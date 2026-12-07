@@ -22,6 +22,8 @@ class RunStats:
     download_queue: int = 0
     inflight_batches: int = 0
     inflight_bytes: int = 0
+    peak_inflight_bytes: int = 0
+    stopped: bool = False
     blocked_reason: str | None = None
     read_seconds: float = 0.0
     parse_seconds: float = 0.0
@@ -106,6 +108,7 @@ class RunStats:
             "download_queue": self.download_queue,
             "inflight_batches": self.inflight_batches,
             "inflight_bytes": self.inflight_bytes,
+            "peak_inflight_bytes": self.peak_inflight_bytes,
             "active_workers": self.active_workers,
             "workers": self.workers,
             "read_seconds": self.read_seconds,

@@ -1,12 +1,15 @@
+import sys
 from collections import defaultdict
 from hashlib import file_digest, sha256
 from json import dumps
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from analyzer.analytics._database import (
     database,
     parquet_source,
+    repo_bucket_sql,
     select_repo_group,
     sql_string,
 )
@@ -96,6 +99,7 @@ def _write_reports(
     groups = config.analytics.repo_groups
     extended = mode == "extended"
     reports = EXTENDED_REPORTS if extended else CORE_REPORTS
+    started = monotonic()
     with database(config) as connection:
         for kind in ("python", "manifests"):
             parquet_source(connection, kind, paths[kind])
@@ -107,16 +111,24 @@ def _write_reports(
                 FROM read_parquet({sql_string(sample_path.absolute())}, hive_partitioning = false)
                 WHERE repo_id IS NOT NULL
             """)
+        # A parallel sort of expanded nested lists can pin too many buffers to spill.
+        connection.execute("SET threads = 1")
+        _prepare_group_inputs(connection, groups, sampled=sample_path is not None)
+        connection.execute(f"SET threads = {config.analytics.threads}")
+        _progress(f"Aggregating {mode}: 0/{groups} repository groups")
         pair_count = 0
         for group in range(groups):
-            pair_count += _aggregate_group(
-                connection,
-                group,
-                groups,
-                sampled=sample_path is not None,
-                extended=extended,
+            group_started = monotonic()
+            pair_count += _aggregate_group(connection, group, extended=extended)
+            _progress(
+                f"Aggregating {mode}: {group + 1}/{groups} repository groups "
+                f"({monotonic() - group_started:.1f}s for this group, "
+                f"{monotonic() - started:.1f}s elapsed)"
             )
+        for view in GROUP_INPUTS:
+            connection.execute(f"DROP TABLE staged_{view}")
         if extended:
+            _progress("Aggregating extended: counting package pairs")
             _write_pair_totals(
                 connection, groups, pair_count, config.analytics.max_cooccurrence_pairs
             )
@@ -141,7 +153,33 @@ def _write_reports(
             queries[output / "coverage.parquet"] = _coverage_query(
                 connection, shard_counts, paths, sampled=sample_path is not None
             )
+        _progress(f"Writing {len(queries)} {mode} reports")
         write_outputs(connection, queries, "parquet")
+
+
+def _progress(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def _prepare_group_inputs(
+    connection: duckdb.DuckDBPyConnection, groups: int, *, sampled: bool
+) -> None:
+    select_repo_group(connection, 0, 1)
+    sample_join = (
+        "SEMI JOIN selected_repos s ON s.repo_id = r.repo_id" if sampled else ""
+    )
+    bucket = repo_bucket_sql("repo_id", groups)
+    # Ordered temporary tables let DuckDB skip other groups via zone maps.
+    # The staging tables and the sort can spill under DuckDB's existing limits.
+    order = "ORDER BY repo_group" if groups > 1 else ""
+    for view, query in GROUP_INPUTS.items():
+        _progress(f"Preparing {view.removeprefix('repo_')} input (groups: {groups})")
+        connection.execute(f"""
+            CREATE TEMP TABLE staged_{view} AS
+            SELECT {bucket} AS repo_group, *
+            FROM ({query.format(sample_join=sample_join)})
+            {order}
+        """)
 
 
 def _load_resolution_evidence(
@@ -166,19 +204,15 @@ def _load_resolution_evidence(
 def _aggregate_group(
     connection: duckdb.DuckDBPyConnection,
     group: int,
-    groups: int,
     *,
-    sampled: bool,
     extended: bool = False,
 ) -> int:
-    select_repo_group(connection, group, groups)
-    sample_join = (
-        "SEMI JOIN selected_repos s ON s.repo_id = r.repo_id" if sampled else ""
-    )
-    for view, query in GROUP_INPUTS.items():
-        connection.execute(
-            f"CREATE TEMP VIEW {view} AS {query.format(sample_join=sample_join)}"
-        )
+    for view in GROUP_INPUTS:
+        connection.execute(f"""
+            CREATE TEMP VIEW {view} AS
+            SELECT * EXCLUDE (repo_group)
+            FROM staged_{view} WHERE repo_group = {group}
+        """)
     for table, query in GROUP_TABLES.items():
         connection.execute(f"CREATE TEMP TABLE {table} AS {query}")
 

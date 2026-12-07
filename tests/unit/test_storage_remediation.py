@@ -1,7 +1,10 @@
 import base64
 import json
 import os
+import signal
 import sqlite3
+import subprocess
+import sys
 from hashlib import sha256
 from pathlib import Path
 
@@ -14,7 +17,7 @@ from analyzer.dataset.reader import SourceBatch
 from analyzer.models import Shard
 from analyzer.storage import provenance as provenance_module
 from analyzer.storage import recovery
-from analyzer.storage.parquet import ResultWriter, artifact_paths, compact_file, publish
+from analyzer.storage.parquet import ResultWriter, artifact_paths, compact_file
 from analyzer.storage.provenance import (
     PROVENANCE_KEY,
     StaleOutputsError,
@@ -77,12 +80,31 @@ def _prepare(config, state):
     return shard, source, writer
 
 
-def test_recovers_mixed_publication_and_packs_result_batches(tmp_path):
+def test_recovers_mixed_publication_after_sigkill_and_packs_result_batches(tmp_path):
     config = _config(tmp_path)
     with State(config) as state:
         shard, source, writer = _prepare(config, state)
         python, manifests = writer.artifacts
-        publish([python])
+        # Die after the first atomic rename, before publishing the second file or
+        # updating SQLite. The child cannot run Python-level cleanup.
+        crashed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import os, signal, sys
+from pathlib import Path
+from analyzer.storage.parquet import Artifact, publish
+publish([Artifact(Path(sys.argv[1]), "python", sys.argv[2])])
+os.kill(os.getpid(), signal.SIGKILL)
+""",
+                str(python.final),
+                python.key,
+            ],
+            check=False,
+            timeout=5,
+        )
+        assert crashed.returncode == -signal.SIGKILL
         first = python.final.stat().st_ino
     with State(config) as state:
         reconcile(config, state)

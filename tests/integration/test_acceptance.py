@@ -122,10 +122,15 @@ def options(root: Path) -> list[str]:
 def checkpoint(root):
     with sqlite3.connect(root / "state.sqlite") as db:
         db.row_factory = sqlite3.Row
-        return {
+        rows = {
             row["language"]: dict(row)
             for row in db.execute("SELECT * FROM shards WHERE active=1")
         }
+    for row in rows.values():
+        for field in ("output_path", "manifest_path", "cache_path"):
+            if row[field] is not None:
+                row[field] = str(root / row[field])
+    return rows
 
 
 def read_rows(path):
@@ -334,9 +339,10 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
     ungrouped = {
         name: read_rows(reports / f"{name}.parquet") for name in CORE_REPORT_NAMES
     }
-    call("aggregate", overrides=("--set", "analytics.repo_groups=3"))
+    progress = call("aggregate", overrides=("--set", "analytics.repo_groups=3"))
+    assert "Aggregating core: 3/3 repository groups" in progress
     reports = report_directory(analytics_dir)
-    for name in set(CORE_REPORT_NAMES) - {"coverage"}:
+    for name in CORE_REPORT_NAMES:
         assert read_rows(reports / f"{name}.parquet") == ungrouped[name], name
     for format in ("csv", "json", "parquet"):
         path = root / format
@@ -366,7 +372,12 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
         assert [
             row["repo_id"] for row in read_rows(root / f"{name}.parquet")
         ] == expected
-    call("aggregate", "--sample", str(root / "sample-a.parquet"))
+    call(
+        "aggregate",
+        "--sample",
+        str(root / "sample-a.parquet"),
+        overrides=("--set", "analytics.repo_groups=3"),
+    )
     reports = report_directory(analytics_dir)
     assert all(
         row["repository_count"] <= 3

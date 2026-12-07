@@ -137,7 +137,12 @@ class _RowGroups:
         while offset < batch.num_rows:
             count = min(batch.num_rows - offset, self.row_limit - self.rows)
             available = self.byte_limit - self.size
-            if (
+            if offset == 0 and count == batch.num_rows and count == 1:
+                size = batch.get_total_buffer_size()
+                if size > available:
+                    self.flush()
+                piece = batch
+            elif (
                 offset == 0
                 and count == batch.num_rows
                 and (size := batch.get_total_buffer_size()) <= available
@@ -275,7 +280,9 @@ class ResultWriter:
             )
             self._groups["python"].append(python)
         if manifest_indices:
-            if self.python or len(manifest_indices) != len(parsed):
+            if (self.python or len(manifest_indices) != len(parsed)) and not (
+                batch.metadata.num_rows == 1 and len(manifest_indices) == 1
+            ):
                 indices = pa.array(manifest_indices, pa.int32())
                 ids, repos = ids.take(indices), repos.take(indices)
             manifests = pa.RecordBatch.from_arrays(

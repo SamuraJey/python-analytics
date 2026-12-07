@@ -60,17 +60,19 @@ def parquet_source(
     connection.execute(f"CREATE TEMP VIEW {kind}_files AS {query}")
 
 
+def repo_bucket_sql(repo_id: str, groups: int) -> str:
+    # Independent of DuckDB's implementation-defined generic hash().
+    return f"md5_number_lower({repo_id}::VARCHAR) % {groups}" if groups > 1 else "0"
+
+
 def select_repo_group(
     connection: duckdb.DuckDBPyConnection, group: int, groups: int
 ) -> None:
-    # Filter each nested list before expanding imports/dependencies. Group membership
-    # does not depend on DuckDB's implementation-defined generic hash().
+    # Filter each nested list before expanding imports/dependencies.
     expression = (
         "ids"
         if groups == 1
-        else (
-            f"list_filter(ids, lambda id: md5_number_lower(id::VARCHAR) % {groups} = {group})"
-        )
+        else f"list_filter(ids, lambda id: {repo_bucket_sql('id', groups)} = {group})"
     )
     connection.execute(
         f"CREATE OR REPLACE TEMP MACRO group_repo_ids(ids) AS {expression}"

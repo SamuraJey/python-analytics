@@ -1,0 +1,25 @@
+[Unit]
+Description=Python Analytics unattended ingestion (%i)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=30min
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=%i
+WorkingDirectory=/home/%i/python-analytics
+EnvironmentFile=-/etc/python-analytics/ingest-%i.env
+ExecStart=/home/%i/python-analytics/.venv/bin/python -m analyzer.production --config config.production.unattended.toml --memory-gib 18 ingest --toml-measurements data/toml-validation-measured/measurements/toml-validation.json
+ExecStopPost=/home/%i/python-analytics/.venv/bin/python -m analyzer.production --config config.production.unattended.toml service-exit
+MemoryMax=20G
+MemorySwapMax=0
+OOMPolicy=stop
+KillMode=mixed
+TimeoutStopSec=90s
+Restart=on-failure
+RestartSec=30s
+RestartPreventExitStatus=20 21 22
+
+[Install]
+WantedBy=multi-user.target

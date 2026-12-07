@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING
 
 import pyarrow as pa
 
-from analyzer.dataset.downloader import DownloadError
+from analyzer.dataset.downloader import DownloadError, InvalidCachedSource
 from analyzer.dataset.reader import OversizedInputRecord, source_batches
+from analyzer.failures import FailureKind, ShardFailure
 from analyzer.pipeline.metrics import RunStats
 from analyzer.pipeline.scheduler import HEARTBEAT, Input, Prefetch
 from analyzer.pipeline.worker import ParserDeadline, ParserPool
@@ -25,7 +26,7 @@ from analyzer.storage.provenance import encode_provenance
 from analyzer.storage.recovery import reconcile, remove_owned
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Collection, Iterable, Mapping
     from concurrent.futures import Future
     from pathlib import Path
 
@@ -51,6 +52,10 @@ def _disk_full(exc: BaseException) -> bool:
 
 
 class IngestionBudgetExceeded(OSError):
+    pass
+
+
+class _RunStopped(Exception):
     pass
 
 
@@ -133,10 +138,12 @@ def _parse_shard(
     stats: RunStats,
     report: Callable[[], None],
     check_disk: DiskCheck,
+    check_stop: Callable[[], None],
 ) -> tuple[int, int]:
     queue: deque[_PendingBatch] = deque()
     sequences = count(1)
     exhausted = False
+    options = config.processing
     parsing_since = stats._parsing_since = monotonic()
     try:
         provenance, source_rows = "", -1
@@ -170,6 +177,7 @@ def _parse_shard(
             pool.restart()
             stats.retry()
             while queue:
+                check_stop()
                 pending = queue[0]
                 future = pending.future
                 batch = pending.batch
@@ -189,57 +197,103 @@ def _parse_shard(
                     )
                 write(batch, parsed)
 
+        def drain_one() -> None:
+            check_stop()
+            pending = queue[0]
+            try:
+                parsed = (
+                    _await_parse(pool, pending.future, report)
+                    if pending.future is not None
+                    else [None] * pending.batch.metadata.num_rows
+                )
+            except BrokenProcessPool as error:
+                recover(error)
+            else:
+                write(pending.batch, parsed)
+
+        reserve_seconds = 0.0
+
+        def reserve(retained: int, solo: bool) -> None:
+            nonlocal reserve_seconds
+            check_stop()
+            if not queue or not (
+                solo or stats.inflight_bytes + retained > options.max_inflight_bytes
+            ):
+                return
+            start = monotonic()
+            while queue and (
+                solo or stats.inflight_bytes + retained > options.max_inflight_bytes
+            ):
+                drain_one()
+            reserve_seconds += monotonic() - start
+
         last_disk_check = monotonic()
         check_disk()
         with (
             writer,
-            closing(source_batches(job.path, config, on_footer=read_footer)) as batches,
+            closing(
+                source_batches(
+                    job.path,
+                    config,
+                    on_footer=read_footer,
+                    on_retained=reserve,
+                )
+            ) as batches,
         ):
             while not exhausted or queue:
+                check_stop()
+                if (
+                    exhausted
+                    or len(queue) >= options.max_inflight_batches
+                    or stats.inflight_bytes + options.max_batch_bytes
+                    > options.max_inflight_bytes
+                ):
+                    drain_one()
+                    continue
                 try:
-                    while (
-                        not exhausted
-                        and len(queue) < config.processing.max_inflight_batches
-                        and stats.inflight_bytes + config.processing.max_batch_bytes
-                        <= config.processing.max_inflight_bytes
-                    ):
-                        pool.check_deadlines()
-                        start = monotonic()
-                        batch = next(batches, None)
-                        stats.read_seconds += monotonic() - start
-                        if batch is None:
-                            exhausted = True
-                            break
-                        if batch.retained_bytes > config.processing.max_batch_bytes:
-                            raise OversizedInputRecord(
-                                "Input batch exceeds its retained-memory budget; "
-                                "increase processing.max_batch_bytes and max_inflight_bytes, then retry-failed"
-                            )
-                        pending = _PendingBatch(next(sequences), batch)
-                        queue.append(pending)
-                        stats.inflight_bytes += batch.retained_bytes
-                        if len(batch.rejected) < batch.metadata.num_rows:
-                            pending.future = pool.submit(
-                                job.shard.language, batch.sources, pending.sequence
-                            )
-                        stats.inflight_batches = len(queue)
-                        report()
-                    if not queue:
-                        break
-                    pending = queue[0]
-                    parsed = (
-                        _await_parse(pool, pending.future, report)
-                        if pending.future is not None
-                        else [None] * pending.batch.metadata.num_rows
-                    )
-                    write(pending.batch, parsed)
+                    pool.check_deadlines()
                 except BrokenProcessPool as error:
                     recover(error)
+                start = monotonic()
+                reserve_seconds = 0.0
+                batch = next(batches, None)
+                stats.read_seconds += monotonic() - start - reserve_seconds
+                check_stop()
+                if batch is None:
+                    exhausted = True
+                    continue
+                while queue and (
+                    batch.solo
+                    or stats.inflight_bytes + batch.retained_bytes
+                    > options.max_inflight_bytes
+                ):
+                    drain_one()
+                pending = _PendingBatch(next(sequences), batch)
+                queue.append(pending)
+                stats.inflight_bytes += batch.retained_bytes
+                stats.inflight_batches = len(queue)
+                stats.peak_inflight_bytes = max(
+                    stats.peak_inflight_bytes, stats.inflight_bytes
+                )
+                try:
+                    if len(batch.rejected) < batch.metadata.num_rows:
+                        pending.future = pool.submit(
+                            job.shard.language, batch.sources, pending.sequence
+                        )
+                except BrokenProcessPool as error:
+                    recover(error)
+                else:
+                    report()
+                    if batch.solo:
+                        drain_one()
+                del batch, pending
+            check_stop()
             start = monotonic()
             writer.finish(provenance, source_rows)
             check_disk()
             stats.write_seconds += monotonic() - start
         start = monotonic()
+        check_stop()
         output_bytes = writer.verify_and_sync()
         check_disk()
         stats.write_seconds += monotonic() - start
@@ -260,6 +314,9 @@ def run(
     retry_failed: bool = False,
     progress: Progress | None = None,
     input_paths: Mapping[str, Path] | None = None,
+    stop: Callable[[], bool] | None = None,
+    automatic: bool = False,
+    only_keys: Collection[str] | None = None,
 ) -> RunStats:
     """Process active shards, or use borrowed sources without copying them for a benchmark."""
     stats = RunStats(workers=config.processing.workers)
@@ -281,9 +338,28 @@ def run(
         if progress is not None:
             progress(stats.snapshot())
 
+    def check_stop() -> None:
+        if stop is not None and stop():
+            raise _RunStopped
+
+    def pulse() -> None:
+        check_stop()
+        report()
+
+    def mark_failed(
+        key: str, failure: ShardFailure, manual_error: str | None = None
+    ) -> None:
+        if automatic:
+            state.fail(key, failure, automatic=True)
+        else:
+            state.reset(key, "FAILED", error=manual_error or str(failure))
+        stats.failed += 1
+
     try:
+        check_stop()
         stale = reconcile(config, state)
         rows = state.status()
+        check_stop()
         selected_languages = set(
             config.dataset.languages if languages is None else languages
         )
@@ -303,32 +379,65 @@ def run(
             if row["language"] in selected_languages
             and row["status"] in eligible
             and (input_paths is None or row["shard_id"] in input_paths)
+            and (only_keys is None or row["artifact_key"] in only_keys)
         ][:limit]
         stats.total = len(selected)
         if not selected:
             abort = False
             return stats
-        prefetch = Prefetch(config, state, stats, rows, selected, input_paths)
+        check_stop()
+        prefetch = Prefetch(
+            config,
+            state,
+            stats,
+            rows,
+            selected,
+            input_paths,
+            automatic=automatic,
+            stop=stop,
+        )
         prefetch.fill()
         report(force=True)
         while prefetch.queued:
-            job = prefetch.take(report)
+            check_stop()
+            job = prefetch.take(pulse)
+            if job is None:
+                raise _RunStopped
+            check_stop()
             try:
                 prefetch.ready(job)
+            except InvalidCachedSource as exc:
+                prefetch.discard(job)
+                if automatic:
+                    mark_failed(job.key, ShardFailure(FailureKind.INTEGRITY, str(exc)))
+                else:
+                    state.reset(job.key, "PENDING", error=str(exc))
+                    stats.blocked += 1
+                    stats.blocked_reason = str(exc)
+                prefetch.fill()
+                report(force=True)
+                continue
             except _INPUT_ERRORS as exc:
                 if _disk_full(exc):
                     raise
                 prefetch.discard(job)
-                state.reset(
-                    job.key,
-                    "FAILED",
-                    error=f"Download or validation failed ({type(exc).__name__})",
+                message = f"Download or validation failed ({type(exc).__name__})"
+                failure = (
+                    exc
+                    if isinstance(exc, ShardFailure)
+                    else ShardFailure(FailureKind.SHARD, message)
                 )
-                stats.failed += 1
+                mark_failed(job.key, failure, message)
+                if automatic:
+                    if failure.kind == FailureKind.DISK:
+                        raise IngestionBudgetExceeded(str(failure))
+                    if failure.kind in {FailureKind.AUTH, FailureKind.SOURCE_CHANGED}:
+                        return stats
                 prefetch.fill()
                 report(force=True)
                 continue
             prefetch.fill()
+            check_stop()
             config.storage.output_dir.mkdir(parents=True, exist_ok=True)
             python, manifests = artifact_paths(config, job.key, job.shard.language)
             existing_bytes = sum(
@@ -338,6 +447,7 @@ def run(
             )
 
             for attempt in range(2):
+                check_stop()
                 writer = ResultWriter(job.key, python, manifests, config)
                 check_disk = partial(_check_disk, config, existing_bytes, writer)
                 state.processing(job.key, python, manifests)
@@ -347,11 +457,15 @@ def run(
                         config.processing.workers,
                         config.processing.parse_timeout_seconds,
                     )
-                error = None
+                failure = None
                 try:
                     output_bytes, source_bytes = _parse_shard(
-                        config, job, pool, writer, stats, report, check_disk
+                        config, job, pool, writer, stats, pulse, check_disk, check_stop
                     )
+                    check_stop()
+                except _RunStopped:
+                    remove_owned(*(artifact.temp for artifact in writer.artifacts))
+                    raise
                 except BrokenProcessPool:
                     remove_owned(*(artifact.temp for artifact in writer.artifacts))
                     pool.close(abort=True)
@@ -359,26 +473,38 @@ def run(
                     if attempt == 0:
                         stats.retry()
                         continue
-                    error = "Parser process failed after one retry"
+                    failure = ShardFailure(
+                        FailureKind.WORKER_POOL, "Parser process failed after one retry"
+                    )
                 except _INPUT_ERRORS as exc:
                     remove_owned(*(artifact.temp for artifact in writer.artifacts))
                     if _disk_full(exc):
                         raise
-                    # An interrupted iterator may still have submitted work to
-                    # the previous pool. Drop it so the next shard starts clean.
+                    # An interrupted iterator may still have submitted work.
                     pool.close(abort=True)
                     pool = None
-                    error = (
-                        str(exc)
-                        if isinstance(exc, OversizedInputRecord)
-                        else f"Shard processing failed ({type(exc).__name__})"
-                    )
+                    if isinstance(exc, OversizedInputRecord):
+                        failure = ShardFailure(
+                            FailureKind.OVERSIZED_RECORD,
+                            str(exc),
+                            details={
+                                "shard_id": job.shard.shard_id,
+                                "content_id": exc.content_id,
+                                "required_bytes": exc.required_bytes,
+                                "limit_bytes": exc.limit_bytes,
+                            },
+                        )
+                    else:
+                        failure = ShardFailure(
+                            FailureKind.SHARD,
+                            f"Shard processing failed ({type(exc).__name__})",
+                        )
                 finally:
                     stats._live_rows = stats._live_failed = stats._live_partial = (
                         stats._live_bytes
                     ) = 0
 
-                if error is None:
+                if failure is None:
                     state.committing(
                         job.key,
                         writer.rows,
@@ -396,16 +522,17 @@ def run(
                     stats.partial_rows += writer.partial_rows
                     stats.source_bytes += source_bytes
                     stats.output_bytes += output_bytes
-                else:
-                    stats.failed += 1
                 prefetch.discard(job)
-                if error is not None:
-                    state.reset(job.key, "FAILED", error=error)
+                if failure is not None:
+                    mark_failed(job.key, failure)
                 break
             prefetch.fill()
             report(force=True)
-        stats.blocked = len(prefetch.remaining)
+        check_stop()
+        stats.blocked += len(prefetch.remaining)
         abort = False
+    except _RunStopped:
+        stats.stopped = True
     except (OSError, sqlite3.Error) as exc:
         if not _disk_full(exc):
             raise

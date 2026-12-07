@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 
 from analyzer.dataset.discovery import _has_source_version
-from analyzer.dataset.downloader import DownloadError, validate_cached_shard
+from analyzer.dataset.downloader import InvalidCachedSource, verify_cached_digest
 from analyzer.storage.parquet import Artifact, publish
 from analyzer.storage.provenance import StaleOutputsError, require_provenance
 from analyzer.storage.state import shard_from_row, sync_directory
@@ -216,7 +216,11 @@ def _finish_requeue(state: State, row: dict) -> None:
 
 
 def _reconcile(
-    config: Config, state: State, stale: dict[str, StaleOutputsError]
+    config: Config,
+    state: State,
+    stale: dict[str, StaleOutputsError],
+    *,
+    preserve_completed: bool = False,
 ) -> int:
     removed = 0
     for row in state.records(active_only=False):
@@ -247,15 +251,30 @@ def _reconcile(
                     stale[key] = exc
                 # Do not remove corrupt, legacy, or incompatible files.
                 continue
+            if (
+                missing
+                and preserve_completed
+                and row["active"]
+                and status == "COMPLETED"
+            ):
+                stale[key] = StaleOutputsError(
+                    key, f"missing artifact: {', '.join(map(str, missing))}"
+                )
+                continue
             if updated is not None and row["active"]:
                 state._save_integrity(key, updated)
             settled = not missing
-        if not row["active"] or status == "FAILED":
-            removed += remove_owned(
-                *(path for a, _ in artifacts for path in (a.temp, a.final))
-            )
-            if cached:
-                removed += remove_owned(cached, part_path(cached))
+        if not row["active"] or status in {"FAILED", "PENDING"}:
+            if cached or artifacts:
+                removed += remove_owned(
+                    *(path for a, _ in artifacts for path in (a.temp, a.final))
+                )
+                if cached:
+                    removed += remove_owned(cached, part_path(cached))
+                if row["active"]:
+                    # Failure metadata survives cleanup, including requeue
+                    # interrupted after it changed FAILED to PENDING.
+                    state.reset(key, status, error=row["error"])
             if not row["active"]:
                 state.drop_inactive(key)
             continue
@@ -266,19 +285,19 @@ def _reconcile(
             if cached:
                 removed += remove_owned(cached, part_path(cached))
             continue
-        if status == "PENDING":
-            continue
 
         removed += remove_owned(
             *(path for a, _ in artifacts for path in (a.temp, a.final))
         )
-        # Only a complete download, atomically renamed by the downloader, is
-        # reusable. A .part file may consist of arbitrary partially filled ranges.
+        # A final path can exist before the SQLite commit. Without its receipt,
+        # neither that path nor a .part file is evidence of a valid download.
         if cached:
             removed += remove_owned(part_path(cached))
             try:
-                validate_cached_shard(cached, shard_from_row(row))
-            except FileNotFoundError, DownloadError:
+                state.verified_cache[key] = verify_cached_digest(
+                    cached, shard_from_row(row), row["cache_sha256"]
+                )
+            except OSError, InvalidCachedSource:
                 removed += remove_owned(cached)
             else:
                 if status != "DOWNLOADED":
@@ -288,9 +307,11 @@ def _reconcile(
     return removed
 
 
-def reconcile(config: Config, state: State) -> dict[str, StaleOutputsError]:
+def reconcile(
+    config: Config, state: State, *, preserve_completed: bool = False
+) -> dict[str, StaleOutputsError]:
     stale: dict[str, StaleOutputsError] = {}
-    _reconcile(config, state, stale)
+    _reconcile(config, state, stale, preserve_completed=preserve_completed)
     return stale
 
 

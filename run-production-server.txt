@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Run from the project root on the Ubuntu server after transferring data/production.
+# Usage: bash run-production-server.txt
+set -euo pipefail
+
+cfg=config.production.server.toml
+toml=data/toml-validation-measured/measurements/toml-validation.json
+
+cmd=(uv run --locked --python 3.14.10 python -m analyzer.production
+  --config "$cfg" --memory-gib 18 ingest --toml-measurements "$toml")
+
+# Abort before downloading if the free space or output budget is insufficient.
+"${cmd[@]}" --budget-only
+
+# Resume Python, then TOML. Analytics is not started.
+exec systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0 "${cmd[@]}"

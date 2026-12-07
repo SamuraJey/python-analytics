@@ -4,6 +4,7 @@ import pytest
 from analyzer.analytics.aggregation import (
     _aggregate_group,
     _load_resolution_evidence,
+    _prepare_group_inputs,
     _write_reports,
 )
 from analyzer.analytics.export import write_outputs
@@ -38,7 +39,8 @@ def test_mismatch_observation_scope_and_exclusive_package_evidence():
             ) AS src(repo_id, parse_status, manifest_type, manifest_identity, dependency_type)
         """)
         _load_resolution_evidence(db)
-        _aggregate_group(db, 0, 1, sampled=False)
+        _prepare_group_inputs(db, 1, sampled=False)
+        _aggregate_group(db, 0)
         assert [
             db.sql(
                 f"SELECT package, repository_count FROM total_top_third_party{suffix}"
@@ -59,7 +61,7 @@ def test_mismatch_observation_scope_and_exclusive_package_evidence():
                    direct_manifest_structural_only FROM group_repo_counts
         """).fetchall() == [(3, 1, 2)]
         db.execute("DROP TABLE group_repo_counts")
-        _aggregate_group(db, 0, 1, sampled=False, extended=True)
+        _aggregate_group(db, 0, extended=True)
         assert db.sql("""
             SELECT status, manifest_identity, repository_count
             FROM total_dependency_mismatch WHERE direction = 'import' ORDER BY status

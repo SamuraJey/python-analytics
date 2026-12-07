@@ -1,0 +1,41 @@
+[dataset]
+languages = ["Python", "TOML"]
+
+[download]
+workers = 2
+prefetch_shards = 2
+max_cache_bytes = 5368709120 # 5 GiB
+
+[processing]
+workers = 6
+max_batch_bytes = 67108864 # 64 MiB
+max_record_bytes = 201326592 # 192 MiB, isolated from ordinary batches
+max_inflight_batches = 18
+max_inflight_bytes = 268435456 # 256 MiB submitted queue
+
+[storage]
+cache_dir = "data/production/cache"
+output_dir = "data/production/results"
+state_db = "data/production/state.sqlite"
+analytics_dir = "data/production/analytics"
+manifest_path = "data/production/dataset_manifest.json"
+min_free_bytes = 8589934592 # 8 GiB
+max_output_bytes = 38654705664 # 36 GiB
+
+[ingestion]
+max_attempts = 3
+retry_base_seconds = 30
+fallback_workers = 4
+temporary_output_bytes = 536870912 # 512 MiB
+metadata_log_bytes = 536870912 # 512 MiB additional workspace overhead
+notify_url_env = "ANALYZER_NOTIFY_URL"
+
+# Separate operations only; not started or reserved by ingestion.
+[analytics]
+temp_directory = "data/production/tmp"
+max_temp_directory_size = "4GB"
+memory_limit = "6GB"
+threads = 4
+repo_groups = 128
+max_report_bytes = 1073741824
+retain_generations = 2

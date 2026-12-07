@@ -37,6 +37,7 @@ class Processing(Settings):
     workers: int = Field(24, gt=0)
     batch_rows: int = Field(1024, gt=0)
     max_batch_bytes: int = Field(16 * 1024**2, gt=0)
+    max_record_bytes: int | None = Field(None, gt=0)
     max_inflight_batches: int = Field(48, gt=0)
     max_inflight_bytes: int = Field(256 * 1024**2, gt=0)
     max_source_bytes: int = Field(5 * 1024**2, gt=0)
@@ -48,6 +49,12 @@ class Processing(Settings):
             raise ValueError("max_source_bytes must not exceed max_batch_bytes")
         if self.max_inflight_bytes < self.max_batch_bytes:
             raise ValueError("max_inflight_bytes must fit one max_batch_bytes batch")
+        if self.max_record_bytes is not None and not (
+            self.max_batch_bytes <= self.max_record_bytes <= self.max_inflight_bytes
+        ):
+            raise ValueError(
+                "max_record_bytes must be between max_batch_bytes and max_inflight_bytes"
+            )
         return self
 
 
@@ -85,12 +92,22 @@ class Analytics(Settings):
         return sorted(value)
 
 
+class Ingestion(Settings):
+    max_attempts: int = Field(3, ge=1, le=10)
+    retry_base_seconds: float = Field(30, gt=0, allow_inf_nan=False)
+    fallback_workers: int = Field(4, gt=0)
+    temporary_output_bytes: int = Field(512 * 1024**2, gt=0)
+    metadata_log_bytes: int = Field(512 * 1024**2, gt=0)
+    notify_url_env: str | None = None
+
+
 class Config(Settings):
     dataset: Dataset = Field(default_factory=Dataset)
     download: Download = Field(default_factory=Download)
     processing: Processing = Field(default_factory=Processing)
     storage: Storage = Field(default_factory=Storage)
     analytics: Analytics = Field(default_factory=Analytics)
+    ingestion: Ingestion = Field(default_factory=Ingestion)
 
 
 def load_config(path: Path | None, overrides: list[str]) -> Config:

@@ -212,21 +212,24 @@ def retry_failed(
 
 @app.command()
 def status(ctx: typer.Context) -> None:
-    """Inspect the durable pipeline checkpoint."""
-    with State(ctx.obj) as state:
-        stale = reconcile(ctx.obj, state)
-        rows = state.status()
+    """Inspect the durable pipeline checkpoint without taking the writer lock."""
+    rows = State.snapshot(ctx.obj)["rows"]
     groups: dict[tuple[str, str], list[int]] = {}
     failures = []
     for row in rows:
-        reason = stale.get(row["artifact_key"])
-        status_label = "INVALID" if reason else row["status"]
+        status_label = row["status"]
+        if (
+            status_label == "FAILED"
+            and row["next_retry_at"] is not None
+            and not row["retry_exhausted"]
+        ):
+            status_label = "WAITING_RETRY"
         totals = groups.setdefault((row["language"], status_label), [0, 0, 0])
         totals[0] += 1
         totals[1] += row["processed_rows"] or 0
         totals[2] += row["failed_rows"] or 0
-        if reason or row["status"] == "FAILED":
-            failures.append((row, reason))
+        if row["status"] == "FAILED":
+            failures.append(row)
     table = Table(title="Shard checkpoint")
     for name in ("Language", "Status", "Shards", "Files", "Errors / skips"):
         table.add_column(
@@ -238,9 +241,9 @@ def status(ctx: typer.Context) -> None:
     for (language, state_status), totals in sorted(groups.items()):
         table.add_row(language, state_status, *(f"{number:,}" for number in totals))
     console.print(table)
-    for row, reason in failures:
+    for row in failures:
         console.print(
-            f"{row['remote_path']} [{row['artifact_key']}]: {reason or row['error'] or 'unclassified failure'}",
+            f"{row['remote_path']} [{row['artifact_key']}]: {row['error'] or 'unclassified failure'}",
             markup=False,
         )
 
