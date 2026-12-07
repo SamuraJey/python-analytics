@@ -1,0 +1,35 @@
+[dataset]
+bucket = "HuggingFaceCode/stack-v3-full"
+languages = ["Python", "TOML"]
+
+[download]
+workers = 2
+prefetch_shards = 2
+max_cache_bytes = 5368709120
+max_retries = 5
+
+[processing]
+workers = 24
+batch_rows = 1024
+max_batch_bytes = 16777216
+max_inflight_batches = 48
+max_source_bytes = 5242880
+parse_timeout_seconds = 5
+
+[storage]
+cache_dir = "./data/cache"
+output_dir = "./data/results"
+state_db = "./data/state.sqlite"
+compression = "zstd"
+analytics_dir = "./data/analytics"
+manifest_path = "./data/dataset_manifest.json"
+row_group_rows = 32768
+row_group_bytes = 67108864
+
+[analytics]
+threads = 16
+memory_limit = "16GB"
+temp_directory = "./data/tmp"
+max_temp_directory_size = "10GB"
+repo_groups = 1
+sensitivity_limits = [1000, 10000]

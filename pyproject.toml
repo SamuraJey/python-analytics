@@ -1,17 +1,48 @@
 [project]
 name = "python-analytics"
 version = "0.1.0"
-description = "Add your description here"
+description = "Repository-level import and dependency analytics for The Stack v3 Full"
 readme = "README.md"
 authors = [
     { name = "SamuraJ", email = "47861714+SamuraJey@users.noreply.github.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "huggingface-hub>=2.6.0",
+    "duckdb>=1.4",
+    "httpx>=0.28",
+    "packaging>=25",
+    "psutil>=7",
+    "pyarrow>=23",
+    "pydantic>=2.11",
+    "rich>=14",
+    "tree-sitter>=0.25",
+    "tree-sitter-python>=0.25",
+    "typer>=0.19",
+]
+
+[project.optional-dependencies]
+dashboard = ["streamlit>=1.52,<2"]
 
 [project.scripts]
-python-analytics = "python_analytics:main"
+analyzer = "analyzer:main"
 
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "analyzer"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0,<10.0.0",
+    "ruff>=0.12",
+    "uv>=0.13.13",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py314"

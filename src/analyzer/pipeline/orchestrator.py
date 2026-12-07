@@ -1,0 +1,372 @@
+from __future__ import annotations
+
+import errno
+import sqlite3
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import closing
+from dataclasses import dataclass
+from itertools import count
+from time import monotonic
+from typing import TYPE_CHECKING
+
+import pyarrow as pa
+
+from analyzer.dataset.downloader import DownloadError
+from analyzer.dataset.reader import source_batches
+from analyzer.pipeline.metrics import RunStats
+from analyzer.pipeline.scheduler import HEARTBEAT, Input, Prefetch
+from analyzer.pipeline.worker import ParserDeadline, ParserPool
+from analyzer.storage.parquet import ResultWriter, artifact_paths, publish
+from analyzer.storage.provenance import encode_provenance
+from analyzer.storage.recovery import reconcile, remove_owned
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+    from concurrent.futures import Future
+    from pathlib import Path
+
+    from analyzer.config import Config
+    from analyzer.dataset.reader import SourceBatch
+    from analyzer.pipeline.worker import ParseResult
+    from analyzer.storage.state import State
+
+
+Progress = Callable[[dict[str, int | float | None]], None]
+_INPUT_ERRORS = (DownloadError, ValueError, OSError, pa.ArrowException)
+
+
+def _disk_full(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, OSError)
+        and exc.errno in {errno.ENOSPC, errno.EDQUOT}
+        or isinstance(exc, sqlite3.Error)
+        and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+    )
+
+
+@dataclass(slots=True)
+class _PendingBatch:
+    sequence: int
+    batch: SourceBatch
+    future: Future[list[ParseResult | None]] | None = None
+
+
+def _await_parse(pool: ParserPool, future: Future, report: Callable[[], None]) -> list:
+    while True:
+        pool.check_deadlines()
+        try:
+            return future.result(timeout=HEARTBEAT)
+        except TimeoutError:
+            report()
+
+
+def _recover_batch(
+    pool: ParserPool,
+    language: str,
+    pending: _PendingBatch,
+    stats: RunStats,
+    report: Callable[[], None],
+) -> list:
+    batch = pending.batch
+
+    def parse(start: int, end: int, repeat: bool = False) -> list:
+        while True:
+            sources = batch.sources[start:end]
+            if all(source is None for source in sources):
+                return [None] * len(sources)
+            try:
+                return _await_parse(
+                    pool,
+                    pool.submit(language, sources, pending.sequence, start),
+                    report,
+                )
+            except ParserDeadline as error:
+                for _, index in error.expired:
+                    batch.sources[index] = None
+                    batch.rejected[index] = "timeout"
+                pool.restart()
+                stats.retry()
+            except BrokenProcessPool:
+                if not pool.has_started(pending.sequence):
+                    raise
+                pool.restart()
+                stats.retry()
+                if end - start == 1:
+                    if repeat:
+                        batch.rejected[start] = "worker_error"
+                        return [None]
+                    repeat = True
+                else:
+                    middle = (start + end) // 2
+                    return parse(start, middle) + parse(middle, end)
+
+    return parse(0, len(batch.sources))
+
+
+def _parse_shard(
+    config: Config,
+    job: Input,
+    pool: ParserPool,
+    writer: ResultWriter,
+    stats: RunStats,
+    report: Callable[[], None],
+) -> tuple[int, int]:
+    queue: deque[_PendingBatch] = deque()
+    sequences = count(1)
+    exhausted = False
+    parsing_since = stats._parsing_since = monotonic()
+    try:
+        provenance, source_rows = "", -1
+
+        def read_footer(schema: pa.Schema, rows: int) -> None:
+            nonlocal provenance, source_rows
+            provenance = encode_provenance(config, job.shard, schema, rows)
+            source_rows = rows
+
+        def write(batch: SourceBatch, parsed: list) -> None:
+            start = monotonic()
+            writer.write(batch, parsed)
+            stats.write_seconds += monotonic() - start
+            stats._live_rows = writer.rows
+            stats._live_failed = writer.failed_rows
+            stats._live_partial = writer.partial_rows
+            stats._live_bytes += batch.source_bytes
+            queue.popleft()
+            stats.inflight_batches = len(queue)
+            report()
+
+        def recover(error: BrokenProcessPool) -> None:
+            if not pool.has_started():
+                raise error
+            expired = dict(error.expired) if isinstance(error, ParserDeadline) else {}
+            pool.restart()
+            stats.retry()
+            while queue:
+                pending = queue[0]
+                future = pending.future
+                batch = pending.batch
+                if (
+                    future is not None
+                    and future.done()
+                    and not future.cancelled()
+                    and future.exception() is None
+                ):
+                    parsed = future.result()
+                else:
+                    if (index := expired.get(pending.sequence)) is not None:
+                        batch.sources[index] = None
+                        batch.rejected[index] = "timeout"
+                    parsed = _recover_batch(
+                        pool, job.shard.language, pending, stats, report
+                    )
+                write(batch, parsed)
+
+        with (
+            writer,
+            closing(source_batches(job.path, config, on_footer=read_footer)) as batches,
+        ):
+            while not exhausted or queue:
+                try:
+                    while (
+                        not exhausted
+                        and len(queue) < config.processing.max_inflight_batches
+                    ):
+                        pool.check_deadlines()
+                        start = monotonic()
+                        batch = next(batches, None)
+                        stats.read_seconds += monotonic() - start
+                        if batch is None:
+                            exhausted = True
+                            break
+                        pending = _PendingBatch(next(sequences), batch)
+                        queue.append(pending)
+                        if len(batch.rejected) < batch.metadata.num_rows:
+                            pending.future = pool.submit(
+                                job.shard.language, batch.sources, pending.sequence
+                            )
+                        stats.inflight_batches = len(queue)
+                        report()
+                    if not queue:
+                        break
+                    pending = queue[0]
+                    parsed = (
+                        _await_parse(pool, pending.future, report)
+                        if pending.future is not None
+                        else [None] * pending.batch.metadata.num_rows
+                    )
+                    write(pending.batch, parsed)
+                except BrokenProcessPool as error:
+                    recover(error)
+            start = monotonic()
+            writer.finish(provenance, source_rows)
+            stats.write_seconds += monotonic() - start
+        start = monotonic()
+        output_bytes = writer.verify_and_sync()
+        stats.write_seconds += monotonic() - start
+        return output_bytes, stats._live_bytes
+    finally:
+        stats.parse_seconds += monotonic() - parsing_since
+        stats._parsing_since = None
+        stats.inflight_batches = 0
+
+
+def run(
+    config: Config,
+    state: State,
+    *,
+    languages: Iterable[str] | None = None,
+    limit: int | None = None,
+    retry_failed: bool = False,
+    progress: Progress | None = None,
+    input_paths: Mapping[str, Path] | None = None,
+) -> RunStats:
+    """Process active shards, or use borrowed sources without copying them for a benchmark."""
+    stats = RunStats(workers=config.processing.workers)
+    prefetch: Prefetch | None = None
+    pool: ParserPool | None = None
+    last_report = -float("inf")
+    abort = True
+
+    def report(*, force: bool = False) -> None:
+        nonlocal last_report
+        if not force and (progress is None or monotonic() - last_report < HEARTBEAT):
+            return
+        last_report = monotonic()
+        stats.active_workers = pool.active_workers if pool else 0
+        if prefetch:
+            stats.cache_bytes = prefetch.buffer.actual_bytes
+            stats.cache_reserved_bytes = prefetch.buffer.reserved_bytes
+            stats.download_queue = prefetch.queued
+        if progress is not None:
+            progress(stats.snapshot())
+
+    try:
+        stale = reconcile(config, state)
+        rows = state.status()
+        selected_languages = set(
+            config.dataset.languages if languages is None else languages
+        )
+        if stale:
+            for row in rows:
+                error = stale.get(row["artifact_key"])
+                if (
+                    error is not None
+                    and row["language"] in selected_languages
+                    and (input_paths is None or row["shard_id"] in input_paths)
+                ):
+                    raise error
+        eligible = {"FAILED"} if retry_failed else {"PENDING", "DOWNLOADED"}
+        selected = [
+            row
+            for row in rows
+            if row["language"] in selected_languages
+            and row["status"] in eligible
+            and (input_paths is None or row["shard_id"] in input_paths)
+        ][:limit]
+        stats.total = len(selected)
+        if not selected:
+            abort = False
+            return stats
+        prefetch = Prefetch(config, state, stats, rows, selected, input_paths)
+        prefetch.fill()
+        report(force=True)
+        while prefetch.queued:
+            job = prefetch.take(report)
+            try:
+                prefetch.ready(job)
+            except _INPUT_ERRORS as exc:
+                if _disk_full(exc):
+                    raise
+                prefetch.discard(job)
+                state.reset(
+                    job.key,
+                    "FAILED",
+                    error=f"Download or validation failed ({type(exc).__name__})",
+                )
+                stats.failed += 1
+                prefetch.fill()
+                report(force=True)
+                continue
+            prefetch.fill()
+            python, manifests = artifact_paths(config, job.key, job.shard.language)
+            for attempt in range(2):
+                writer = ResultWriter(job.key, python, manifests, config)
+                state.processing(job.key, python, manifests)
+                start = monotonic()
+                if pool is None:
+                    pool = ParserPool(
+                        config.processing.workers,
+                        config.processing.parse_timeout_seconds,
+                    )
+                error = None
+                try:
+                    output_bytes, source_bytes = _parse_shard(
+                        config, job, pool, writer, stats, report
+                    )
+                except BrokenProcessPool:
+                    remove_owned(*(artifact.temp for artifact in writer.artifacts))
+                    pool.close(abort=True)
+                    pool = None
+                    if attempt == 0:
+                        stats.retry()
+                        continue
+                    error = "Parser process failed after one retry"
+                except _INPUT_ERRORS as exc:
+                    remove_owned(*(artifact.temp for artifact in writer.artifacts))
+                    if _disk_full(exc):
+                        raise
+                    # An interrupted iterator may still have submitted work to
+                    # the previous pool. Drop it so the next shard starts clean.
+                    pool.close(abort=True)
+                    pool = None
+                    error = f"Shard processing failed ({type(exc).__name__})"
+                finally:
+                    stats._live_rows = stats._live_failed = stats._live_partial = (
+                        stats._live_bytes
+                    ) = 0
+
+                if error is None:
+                    state.committing(
+                        job.key,
+                        writer.rows,
+                        writer.failed_rows,
+                        writer.manifest_rows,
+                        output_bytes,
+                        monotonic() - start,
+                        writer.provenance,
+                    )
+                    publish(writer.artifacts)
+                    state.transition(job.key, "COMPLETED")
+                    stats.completed += 1
+                    stats.rows += writer.rows
+                    stats.failed_rows += writer.failed_rows
+                    stats.partial_rows += writer.partial_rows
+                    stats.source_bytes += source_bytes
+                    stats.output_bytes += output_bytes
+                else:
+                    stats.failed += 1
+                prefetch.discard(job)
+                if error is not None:
+                    state.reset(job.key, "FAILED", error=error)
+                break
+            prefetch.fill()
+            report(force=True)
+        stats.blocked = len(prefetch.remaining)
+        abort = False
+    except (OSError, sqlite3.Error) as exc:
+        if not _disk_full(exc):
+            raise
+        stats.blocked = max(1, stats.total - stats.completed - stats.failed)
+    finally:
+        try:
+            if pool is not None:
+                pool.close(abort=abort)
+                pool = None
+        finally:
+            if prefetch is not None:
+                prefetch.close()
+            stats._finished = monotonic()
+            report(force=True)
+    return stats
