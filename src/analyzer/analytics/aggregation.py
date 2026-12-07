@@ -13,11 +13,14 @@ from analyzer.analytics._database import (
 from analyzer.analytics.export import write_outputs
 from analyzer.analytics.generation import AGGREGATION_VERSION, publish_generation
 from analyzer.analytics.queries import (
+    CORE_REPORT_NAMES,
+    CORE_REPORTS,
+    EXTENDED_REPORT_NAMES,
+    EXTENDED_REPORTS,
     GROUP_INPUTS,
     GROUP_TABLES,
+    PAIR_CARDINALITY,
     REPO_METRICS,
-    REPORT_NAMES,
-    REPORTS,
 )
 from analyzer.resolution.packages import ALIASES
 from analyzer.resolution.stdlib import stdlib_inventory
@@ -30,9 +33,15 @@ if TYPE_CHECKING:
 
 
 def aggregate(
-    config: Config, state: State, *, sample_path: Path | None = None
+    config: Config, state: State, *, sample_path: Path | None = None, mode: str = "core"
 ) -> list[Path]:
     """Compute repository-level reports from the actual completed Parquet outputs."""
+    if mode == "core":
+        names = CORE_REPORT_NAMES
+    elif mode == "extended":
+        names = EXTENDED_REPORT_NAMES
+    else:
+        raise ValueError(f"Unknown analytics mode: {mode}")
     paths = state.completed_outputs()
     shard_counts = _shard_counts(state.status())
     sample_digest = None
@@ -43,6 +52,11 @@ def aggregate(
     metadata = {
         "aggregation_version": AGGREGATION_VERSION,
         "settings": {
+            **(
+                {"max_cooccurrence_pairs": config.analytics.max_cooccurrence_pairs}
+                if mode == "extended"
+                else {}
+            ),
             "repo_groups": config.analytics.repo_groups,
             "sensitivity_limits": config.analytics.sensitivity_limits,
             "resolution_sha256": sha256(
@@ -55,12 +69,19 @@ def aggregate(
     }
 
     def build_reports(output: Path) -> None:
-        _write_reports(config, paths, shard_counts, inventory, output, sample_path)
+        _write_reports(
+            config, paths, shard_counts, inventory, output, sample_path, mode
+        )
 
     directory = publish_generation(
-        config.storage.analytics_dir, metadata, build_reports
+        config.storage.analytics_dir,
+        metadata,
+        build_reports,
+        mode=mode,
+        retain_generations=config.analytics.retain_generations,
+        max_report_bytes=config.analytics.max_report_bytes,
     )
-    return [directory / f"{name}.parquet" for name in REPORT_NAMES]
+    return [directory / f"{name}.parquet" for name in names]
 
 
 def _write_reports(
@@ -70,8 +91,11 @@ def _write_reports(
     inventory: dict[str, str],
     output: Path,
     sample_path: Path | None,
+    mode: str,
 ) -> None:
     groups = config.analytics.repo_groups
+    extended = mode == "extended"
+    reports = EXTENDED_REPORTS if extended else CORE_REPORTS
     with database(config) as connection:
         for kind in ("python", "manifests"):
             parquet_source(connection, kind, paths[kind])
@@ -83,13 +107,21 @@ def _write_reports(
                 FROM read_parquet({sql_string(sample_path.absolute())}, hive_partitioning = false)
                 WHERE repo_id IS NOT NULL
             """)
+        pair_count = 0
         for group in range(groups):
-            _aggregate_group(connection, group, groups, sampled=sample_path is not None)
-        coverage = _coverage_query(
-            connection, shard_counts, paths, sampled=sample_path is not None
-        )
+            pair_count += _aggregate_group(
+                connection,
+                group,
+                groups,
+                sampled=sample_path is not None,
+                extended=extended,
+            )
+        if extended:
+            _write_pair_totals(
+                connection, groups, pair_count, config.analytics.max_cooccurrence_pairs
+            )
         queries = {}
-        for name, report in REPORTS.items():
+        for name, report in reports.items():
             denominator = (
                 ""
                 if report.denominator is None
@@ -105,7 +137,10 @@ def _write_reports(
                 GROUP BY {report.dimensions}
                 ORDER BY repository_count DESC, {report.dimensions}
             """
-        queries[output / "coverage.parquet"] = coverage
+        if not extended:
+            queries[output / "coverage.parquet"] = _coverage_query(
+                connection, shard_counts, paths, sampled=sample_path is not None
+            )
         write_outputs(connection, queries, "parquet")
 
 
@@ -129,8 +164,13 @@ def _load_resolution_evidence(
 
 
 def _aggregate_group(
-    connection: duckdb.DuckDBPyConnection, group: int, groups: int, *, sampled: bool
-) -> None:
+    connection: duckdb.DuckDBPyConnection,
+    group: int,
+    groups: int,
+    *,
+    sampled: bool,
+    extended: bool = False,
+) -> int:
     select_repo_group(connection, group, groups)
     sample_join = (
         "SEMI JOIN selected_repos s ON s.repo_id = r.repo_id" if sampled else ""
@@ -142,7 +182,18 @@ def _aggregate_group(
     for table, query in GROUP_TABLES.items():
         connection.execute(f"CREATE TEMP TABLE {table} AS {query}")
 
-    targets = {f"total_{name}": report.local_counts for name, report in REPORTS.items()}
+    reports = EXTENDED_REPORTS if extended else CORE_REPORTS
+    targets = {
+        f"total_{name}": report.local_counts
+        for name, report in reports.items()
+        if name != "package_cooccurrence"
+    }
+    pair_count = 0
+    if extended:
+        pair_count = connection.execute(PAIR_CARDINALITY).fetchone()[0]
+        targets["pair_packages"] = f"""
+            SELECT {group} AS repo_group, repo_id, package FROM repo_packages
+        """
     metrics = ", ".join(
         f"count(*) FILTER (WHERE {condition}) AS {name}"
         for name, condition in REPO_METRICS.items()
@@ -158,6 +209,37 @@ def _aggregate_group(
         connection.execute(f"DROP TABLE {table}")
     for view in GROUP_INPUTS:
         connection.execute(f"DROP VIEW {view}")
+    return pair_count
+
+
+def _write_pair_totals(
+    connection: duckdb.DuckDBPyConnection, groups: int, count: int, limit: int
+) -> None:
+    if count > limit:
+        raise ValueError(
+            f"Exact package co-occurrence requires {count:,} repository-package pairs, "
+            f"exceeding analytics.max_cooccurrence_pairs ({limit:,})"
+        )
+    # The global preflight is complete. Keep the quadratic operation group-local.
+    if count == 0:
+        connection.execute("""
+            CREATE TEMP TABLE total_package_cooccurrence (
+                package_a VARCHAR, package_b VARCHAR, repository_count BIGINT
+            )
+        """)
+        return
+    report = EXTENDED_REPORTS["package_cooccurrence"]
+    for group in range(groups):
+        connection.execute(f"""
+            CREATE OR REPLACE TEMP VIEW repo_packages AS
+            SELECT repo_id, package FROM pair_packages WHERE repo_group = {group}
+        """)
+        start = (
+            "CREATE TEMP TABLE total_package_cooccurrence AS"
+            if group == 0
+            else "INSERT INTO total_package_cooccurrence"
+        )
+        connection.execute(f"{start} {report.local_counts}")
 
 
 def _shard_counts(shard_status: list[dict]) -> list[tuple[str, str, int, int, int]]:

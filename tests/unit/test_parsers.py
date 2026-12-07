@@ -105,6 +105,62 @@ il.import_module('also_not_real')
     assert all(row["import_kind"] == "dynamic" for row in dynamic)
 
 
+def test_function_bodies_skip_class_aliases_but_defaults_and_decorators_use_them():
+    _, _, imports, _ = parse_source(
+        "Python",
+        """
+from importlib import import_module as load
+
+def outer():
+    from importlib import import_module as closure_load
+
+    class Example:
+        load = replacement
+        from importlib import import_module as class_load
+
+        @class_load('decorator')
+        async def method(self, value=class_load('default')):
+            load('module_binding')
+            closure_load('closure_binding')
+            class_load('ignored_class_binding')
+
+            def nested():
+                closure_load('nested_binding')
+            return nested
+
+        class Nested:
+            class_load('ignored_outer_class_binding')
+            closure_load('nested_class_binding')
+""",
+    )
+    assert [row["module_path"] for row in imports if row["is_dynamic"]] == [
+        "decorator",
+        "default",
+        "module_binding",
+        "closure_binding",
+        "nested_binding",
+        "nested_class_binding",
+    ]
+
+
+def test_dynamic_import_accepts_signed_integer_levels_without_evaluation():
+    _, _, imports, _ = parse_source(
+        "Python",
+        """
+__import__('positive', level=+2)
+__import__('zero', None, None, (), -0)
+__import__('invalid_negative', level=-1)
+__import__('invalid_boolean', level=+True)
+__import__('invalid_expression', level=1 + 1)
+__import__('invalid_large', level=+2049)
+""",
+    )
+    assert [(row["module_path"], row["is_relative"]) for row in imports] == [
+        ("..positive", True),
+        ("zero", False),
+    ]
+
+
 def test_tree_sitter_salvages_imports_and_skips_non_code():
     status, parser, imports, _ = parse_source(
         "Python",
@@ -194,29 +250,45 @@ setup(install_requires=requirements)
 """,
     )
     assert manifests == [
-        {"manifest_type": "setup.py", "parse_status": "partial", "dependencies": []}
+        {
+            "manifest_type": "setup.py",
+            "manifest_identity": "structural",
+            "parse_status": "partial",
+            "dependencies": [],
+        }
     ]
 
 
-def test_pathless_project_requires_packaging_evidence_and_remains_tentative():
+def test_pathless_project_requires_packaging_evidence():
     assert parse_source("TOML", '[project]\nname = "unrelated"\nversion = "1"') == (
         "success",
         "tomllib",
         [],
         [],
     )
-    assert parse_source("TOML", "[project]\ndependencies = []") == (
-        "partial",
-        "tomllib",
-        [],
-        [
-            {
-                "manifest_type": "pyproject.toml",
-                "parse_status": "partial",
-                "dependencies": [],
-            }
-        ],
-    )
+
+
+def test_structural_empty_manifests_are_successful():
+    for language, source, parser, kind in (
+        ("TOML", "[project]\ndependencies = []", "tomllib", "pyproject.toml"),
+        ("TOML", "[dependency-groups]", "tomllib", "pyproject.toml"),
+        ("INI", "[options]\ninstall_requires =", "configparser", "setup.cfg"),
+        ("INI", "[options.extras_require]", "configparser", "setup.cfg"),
+        ("Python", "from setuptools import setup\nsetup()", "ast", "setup.py"),
+    ):
+        status, actual_parser, _, manifests = parse_source(language, source)
+        assert (status, actual_parser, manifests) == (
+            "success",
+            parser,
+            [
+                {
+                    "manifest_type": kind,
+                    "manifest_identity": "structural",
+                    "parse_status": "success",
+                    "dependencies": [],
+                }
+            ],
+        )
 
 
 def test_pyproject_dependency_sources_and_redaction():
@@ -294,11 +366,12 @@ version = "1.0+private"
 source = {url = "https://private:secret@example.test/secret"}
 """,
         )
-        assert status == "partial"
+        assert status == "success"
         assert manifests == [
             {
                 "manifest_type": kind,
-                "parse_status": "partial",
+                "manifest_identity": "structural",
+                "parse_status": "success",
                 "dependencies": [
                     {
                         "package": "foo-bar",
@@ -358,5 +431,12 @@ def test_invalid_manifest_syntax_reports_status_only():
         assert (status, imports, manifests) == (
             "error",
             [],
-            [{"manifest_type": "unknown", "parse_status": "error", "dependencies": []}],
+            [
+                {
+                    "manifest_type": "unknown",
+                    "manifest_identity": None,
+                    "parse_status": "error",
+                    "dependencies": [],
+                }
+            ],
         )

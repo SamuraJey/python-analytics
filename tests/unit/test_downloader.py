@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -56,6 +57,32 @@ class DownloaderTests(TestCase):
             self.assertFalse(target.exists())
             self.assertFalse(target.with_suffix(".parquet.part").exists())
             retry.assert_not_called()
+
+    def test_versionless_remote_shard_is_neither_discovered_nor_downloaded(self):
+        path = "contents/language=Python/source.parquet"
+        config = Config(dataset=Dataset(languages=["Python"]))
+        listing = [
+            SimpleNamespace(type="file", path=path, size=12, xet_hash=" "),
+        ]
+        with (
+            patch("analyzer.dataset.discovery.list_bucket_tree", return_value=listing),
+            self.assertRaisesRegex(
+                RuntimeError, "source.parquet has no source version"
+            ),
+        ):
+            discover(config)
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "target.parquet"
+            shard = Shard("test", path, "Python", 12, None)
+            with (
+                patch("analyzer.dataset.downloader._copy_remote") as transfer,
+                self.assertRaisesRegex(
+                    DownloadError, "source.parquet has no source version"
+                ),
+            ):
+                download(config, shard, target, Mock())
+            transfer.assert_not_called()
+            self.assertEqual(list(target.parent.iterdir()), [])
 
     def test_enospc_keeps_errno_cleans_partial_and_is_not_retried(self):
         with TemporaryDirectory() as directory:

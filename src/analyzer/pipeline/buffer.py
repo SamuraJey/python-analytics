@@ -17,9 +17,10 @@ def _size(path: Path) -> int:
 
 
 class DiskBuffer:
-    def __init__(self, directory: Path, capacity: int) -> None:
+    def __init__(self, directory: Path, capacity: int, min_free_bytes: int = 0) -> None:
         self.directory = directory
         self.capacity = capacity
+        self.min_free_bytes = min_free_bytes
         self._claims: dict[Path, int] = {}
         self._downloading: set[Path] = set()
         self.reserved_bytes = 0
@@ -45,7 +46,7 @@ class DiskBuffer:
         remaining = sum(
             max(0, self._claims[p] - self._written(p)) for p in self._downloading
         )
-        if disk_usage(self.directory).free < remaining + size:
+        if disk_usage(self.directory).free < self.min_free_bytes + remaining + size:
             return False
         self.track(path, size)
         self._downloading.add(path)

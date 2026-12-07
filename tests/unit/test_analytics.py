@@ -25,6 +25,7 @@ def test_shared_content_counts_unique_repos_without_spilling():
             CREATE TEMP TABLE manifests_files AS
             SELECT range(1, 20001) AS repo_ids, 'success' AS parse_status,
                    'pyproject.toml' AS manifest_type,
+                   'structural' AS manifest_identity,
                    [
                        {'package': 'numpy', 'dependency_type': 'runtime', 'is_direct': true},
                        {'package': 'pandas', 'dependency_type': 'optional', 'is_direct': true}
@@ -60,7 +61,7 @@ def test_only_supported_direct_dependencies_prove_imported_packages():
             """)
         db.execute("""
             CREATE TEMP TABLE manifests_files AS
-            SELECT repo_ids, parse_status, manifest_type,
+            SELECT repo_ids, parse_status, manifest_type, 'structural' AS manifest_identity,
                    [{'package': package, 'dependency_type': dependency_type,
                      'is_direct': is_direct}] AS dependencies
             FROM (VALUES
@@ -88,6 +89,9 @@ def test_only_supported_direct_dependencies_prove_imported_packages():
             SELECT package, sum(repository_count)
             FROM total_top_third_party_declared GROUP BY package ORDER BY package
             """).fetchall() == [("numpy", 2), ("opencv-python", 1)]
+        db.execute("DROP TABLE group_repo_counts")
+        for group in range(2):
+            _aggregate_group(db, group, 2, sampled=False, extended=True)
         assert db.sql("""
             SELECT status, sum(repository_count) FROM total_dependency_mismatch
             WHERE root_module = 'cv2' GROUP BY status ORDER BY status

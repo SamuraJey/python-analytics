@@ -4,7 +4,7 @@ import hashlib
 import json
 import stat
 from os import stat_result
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 
 from huggingface_hub import list_bucket_tree
 from huggingface_hub.constants import ENDPOINT
@@ -20,6 +20,10 @@ if TYPE_CHECKING:
     from analyzer.config import Config
 
 
+def _has_source_version(value: str | None) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _stat_version(info: stat_result) -> str:
     return f"stat:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
 
@@ -31,7 +35,7 @@ def _local_files(root: Path, prefix: str) -> Iterator[tuple[str, int, str]]:
             yield path.relative_to(root).as_posix(), info.st_size, _stat_version(info)
 
 
-def _bucket_files(bucket: str, prefix: str) -> Iterator[tuple[str, int, str | None]]:
+def _bucket_files(bucket: str, prefix: str) -> Iterator[tuple[str, int, str]]:
     try:
         for item in list_bucket_tree(bucket, prefix=prefix, recursive=True):
             if (
@@ -39,7 +43,12 @@ def _bucket_files(bucket: str, prefix: str) -> Iterator[tuple[str, int, str | No
                 and item.path.startswith(prefix + "/")
                 and item.path.endswith(".parquet")
             ):
-                yield item.path, item.size, item.xet_hash or None
+                version = item.xet_hash
+                if not _has_source_version(version):
+                    raise RuntimeError(
+                        f"Bucket shard {item.path} has no source version"
+                    )
+                yield item.path, item.size, version
     except HfHubHTTPError as error:
         raise RuntimeError(
             f"Bucket listing failed (HTTP {error.response.status_code})"

@@ -54,6 +54,7 @@ MANIFEST_SCHEMA = pa.schema(
     [
         *BASE_FIELDS,
         ("manifest_type", pa.string()),
+        ("manifest_identity", pa.string()),
         ("parse_status", pa.string()),
         ("dependencies", pa.list_(DEPENDENCY)),
     ]
@@ -228,12 +229,8 @@ class ResultWriter:
         ids = batch.metadata.column("content_id").cast(pa.string())
         repos = batch.metadata.column("repo_ids").cast(BASE_FIELDS[1][1])
         statuses, parsers, imports = [], [], []
-        manifest_indices, manifest_types, manifest_statuses, dependencies = (
-            [],
-            [],
-            [],
-            [],
-        )
+        manifest_indices, manifest_types, manifest_identities = [], [], []
+        manifest_statuses, dependencies = [], []
         for index, result in enumerate(parsed):
             if result is None:
                 status, parser, module_imports, entries = (
@@ -254,11 +251,13 @@ class ResultWriter:
                 for entry in entries:
                     manifest_indices.append(index)
                     manifest_types.append(entry["manifest_type"])
+                    manifest_identities.append(entry["manifest_identity"])
                     manifest_statuses.append(entry["parse_status"])
                     dependencies.append(entry["dependencies"])
             elif not self.python:
                 manifest_indices.append(index)
                 manifest_types.append(None)
+                manifest_identities.append(None)
                 manifest_statuses.append(status)
                 dependencies.append([])
 
@@ -284,6 +283,7 @@ class ResultWriter:
                     ids,
                     repos,
                     pa.array(manifest_types, pa.string()),
+                    pa.array(manifest_identities, pa.string()),
                     pa.array(manifest_statuses, pa.string()),
                     pa.array(dependencies, MANIFEST_SCHEMA.field("dependencies").type),
                 ],

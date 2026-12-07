@@ -38,6 +38,7 @@ class Processing(Settings):
     batch_rows: int = Field(1024, gt=0)
     max_batch_bytes: int = Field(16 * 1024**2, gt=0)
     max_inflight_batches: int = Field(48, gt=0)
+    max_inflight_bytes: int = Field(256 * 1024**2, gt=0)
     max_source_bytes: int = Field(5 * 1024**2, gt=0)
     parse_timeout_seconds: float = Field(5, gt=0, allow_inf_nan=False)
 
@@ -45,6 +46,8 @@ class Processing(Settings):
     def file_fits_batch(self) -> Self:
         if self.max_source_bytes > self.max_batch_bytes:
             raise ValueError("max_source_bytes must not exceed max_batch_bytes")
+        if self.max_inflight_bytes < self.max_batch_bytes:
+            raise ValueError("max_inflight_bytes must fit one max_batch_bytes batch")
         return self
 
 
@@ -57,6 +60,8 @@ class Storage(Settings):
     manifest_path: Path = Path("data/dataset_manifest.json")
     row_group_rows: int = Field(32_768, gt=0, le=1_048_576)
     row_group_bytes: int = Field(64 * 1024**2, gt=0)
+    max_output_bytes: int = Field(40 * 1024**3, gt=0)
+    min_free_bytes: int = Field(2 * 1024**3, ge=0)
 
 
 class Analytics(Settings):
@@ -65,6 +70,9 @@ class Analytics(Settings):
     temp_directory: Path = Path("data/tmp")
     max_temp_directory_size: str = "10GB"
     repo_groups: int = Field(1, gt=0)
+    max_cooccurrence_pairs: int = Field(100_000_000, gt=0)
+    retain_generations: int = Field(2, gt=0)
+    max_report_bytes: int = Field(2 * 1024**3, gt=0)
     sensitivity_limits: list[int] = Field(
         default_factory=lambda: [1_000, 10_000], min_length=1
     )

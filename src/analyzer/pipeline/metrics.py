@@ -21,6 +21,8 @@ class RunStats:
     cache_reserved_bytes: int = 0
     download_queue: int = 0
     inflight_batches: int = 0
+    inflight_bytes: int = 0
+    blocked_reason: str | None = None
     read_seconds: float = 0.0
     parse_seconds: float = 0.0
     write_seconds: float = 0.0
@@ -103,6 +105,7 @@ class RunStats:
             "cache_reserved_bytes": self.cache_reserved_bytes,
             "download_queue": self.download_queue,
             "inflight_batches": self.inflight_batches,
+            "inflight_bytes": self.inflight_bytes,
             "active_workers": self.active_workers,
             "workers": self.workers,
             "read_seconds": self.read_seconds,

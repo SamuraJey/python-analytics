@@ -1,6 +1,8 @@
+import sys
+
 import pytest
 
-from analyzer.validation import compare
+from analyzer.validation import compare, profile
 
 
 def test_spearman_reranks_shared_packages_with_average_ties():
@@ -24,3 +26,23 @@ def test_top_overlap_has_deterministic_cutoff_ties():
     result = compare(left, right)
     assert result["top_20_overlap"] == 10
     assert result["top_100_overlap"] == 90
+
+
+def test_profile_captures_final_disk_after_process_disappears(tmp_path):
+    directory = tmp_path / "results"
+    directory.mkdir()
+    target = directory / "final.parquet"
+    stats = profile(
+        tmp_path,
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(bytes(4096))",
+            str(target),
+        ],
+        2**20,
+        2**30,
+        0,
+    )
+    assert stats["returncode"] == 0 and stats["blocked"] is None
+    assert stats["peak_results_bytes"] == 4096

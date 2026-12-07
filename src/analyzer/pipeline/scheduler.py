@@ -47,7 +47,9 @@ class Prefetch:
         self._stats = stats
         self._limit = config.download.prefetch_shards
         directory = config.storage.cache_dir.resolve()
-        self.buffer = DiskBuffer(directory, config.download.max_cache_bytes)
+        self.buffer = DiskBuffer(
+            directory, config.download.max_cache_bytes, config.storage.min_free_bytes
+        )
         self.remaining = deque(selected)
         self._input_paths = input_paths
         self._queued: list[Input] = []

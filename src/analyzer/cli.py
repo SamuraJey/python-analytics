@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 import psutil
 import typer
+from duckdb import Error as DuckDBError
 from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
@@ -15,6 +16,7 @@ from rich.table import Table
 from analyzer import analytics
 from analyzer.analytics.audit import audit as run_audit
 from analyzer.analytics.audit import create_plan, register_stage
+from analyzer.analytics.generation import report_directory
 from analyzer.benchmark import benchmark as worker_benchmark
 from analyzer.benchmark import cleanup_scratch
 from analyzer.config import Config, Language, load_config
@@ -41,6 +43,7 @@ Workers = Annotated[
     int | None, typer.Option(min=1, help="Override the number of parser processes.")
 ]
 OutputFormat = Literal["csv", "json", "parquet"]
+ReportMode = Literal["core", "extended"]
 
 
 @app.callback()
@@ -167,7 +170,9 @@ def execute(
         f"{bytes_label(stats.output_bytes)} written"
     )
     if stats.blocked:
-        errors.print("Source buffer or disk space unavailable. Free space and resume.")
+        errors.print(
+            f"Ingestion paused: {stats.blocked_reason or 'source cache or free disk reserve unavailable'}. Free space or adjust the budget and resume."
+        )
     if stats.failed or stats.blocked:
         raise typer.Exit(code=1)
 
@@ -209,16 +214,19 @@ def retry_failed(
 def status(ctx: typer.Context) -> None:
     """Inspect the durable pipeline checkpoint."""
     with State(ctx.obj) as state:
+        stale = reconcile(ctx.obj, state)
         rows = state.status()
     groups: dict[tuple[str, str], list[int]] = {}
     failures = []
     for row in rows:
-        totals = groups.setdefault((row["language"], row["status"]), [0, 0, 0])
+        reason = stale.get(row["artifact_key"])
+        status_label = "INVALID" if reason else row["status"]
+        totals = groups.setdefault((row["language"], status_label), [0, 0, 0])
         totals[0] += 1
         totals[1] += row["processed_rows"] or 0
         totals[2] += row["failed_rows"] or 0
-        if row["status"] == "FAILED":
-            failures.append(row)
+        if reason or row["status"] == "FAILED":
+            failures.append((row, reason))
     table = Table(title="Shard checkpoint")
     for name in ("Language", "Status", "Shards", "Files", "Errors / skips"):
         table.add_column(
@@ -230,11 +238,44 @@ def status(ctx: typer.Context) -> None:
     for (language, state_status), totals in sorted(groups.items()):
         table.add_row(language, state_status, *(f"{number:,}" for number in totals))
     console.print(table)
-    for row in failures:
+    for row, reason in failures:
         console.print(
-            f"{row['remote_path']}: {row['error'] or 'unclassified failure'}",
+            f"{row['remote_path']} [{row['artifact_key']}]: {reason or row['error'] or 'unclassified failure'}",
             markup=False,
         )
+
+
+@app.command()
+def verify(
+    ctx: typer.Context,
+    artifact_key: str | None = None,
+    mode: ReportMode | None = None,
+) -> None:
+    """Rehash completed shard artifacts, or all reports in the requested generation."""
+    if mode is not None:
+        if artifact_key is not None:
+            raise typer.BadParameter("Use either --mode or --artifact-key")
+        with State(ctx.obj):
+            path = report_directory(
+                ctx.obj.storage.analytics_dir, mode=mode, verify=True
+            )
+        console.print(f"Verified {mode} generation {path.name}")
+        return
+    with State(ctx.obj) as state:
+        invalid = state.verify_outputs(artifact_key)
+    for key, reason in invalid.items():
+        errors.print(f"{key}: {reason}", markup=False)
+    if invalid:
+        raise typer.Exit(1)
+    console.print("Verified completed shard artifacts")
+
+
+@app.command()
+def requeue_invalid(ctx: typer.Context, artifact_key: str) -> None:
+    """Archive the files of one invalid shard and requeue it. Valid files are refused."""
+    with State(ctx.obj) as state:
+        state.requeue_invalid(artifact_key)
+    console.print(f"Requeued {artifact_key}; run analyzer resume")
 
 
 @app.command()
@@ -351,12 +392,13 @@ def aggregate(
     sample_path: Annotated[
         Path | None, typer.Option("--sample", exists=True, dir_okay=False)
     ] = None,
+    mode: ReportMode = "core",
 ) -> None:
-    """Generate DuckDB reports over completed results, optionally for a sample."""
+    """Generate core or extended DuckDB reports, independently of ingestion."""
     config: Config = ctx.obj
     with State(config) as state:
         reconcile(config, state)
-        paths = analytics.aggregate(config, state, sample_path=sample_path)
+        paths = analytics.aggregate(config, state, sample_path=sample_path, mode=mode)
     console.print(
         f"Wrote {len(paths)} reports to {config.storage.analytics_dir}", markup=False
     )
@@ -404,11 +446,12 @@ def export(
     format: OutputFormat = "csv",
     output_dir: Path | None = None,
     report: str | None = None,
+    mode: ReportMode | None = None,
 ) -> None:
     """Export all reports or one exact report name."""
     with State(ctx.obj):
         paths = analytics.export(
-            ctx.obj, format=format, output_dir=output_dir, report=report
+            ctx.obj, format=format, output_dir=output_dir, report=report, mode=mode
         )
     console.print(f"Exported {len(paths)} {format.upper()} report(s)")
 
@@ -424,7 +467,7 @@ def cleanup(ctx: typer.Context) -> None:
 def main() -> None:
     try:
         app()
-    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, DuckDBError) as exc:
         errors.print(str(exc), markup=False)
         raise SystemExit(1) from None
 

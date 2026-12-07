@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+import json
+import os
+import stat
+from hashlib import file_digest
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import TYPE_CHECKING
 
+import pyarrow as pa
+
+from analyzer.dataset.discovery import _has_source_version
 from analyzer.dataset.downloader import DownloadError, validate_cached_shard
 from analyzer.storage.parquet import Artifact, publish
 from analyzer.storage.provenance import StaleOutputsError, require_provenance
@@ -46,43 +54,165 @@ def _artifacts(row: dict) -> list[tuple[Artifact, int]]:
     ]
 
 
-def _valid_size(artifact: Artifact, path: Path, rows: int, provenance: str) -> int:
+def _witness(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _identity(path: Path, key: str) -> tuple[int, int, int, int, int]:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise StaleOutputsError(key, f"{path} is not a regular file")
+    return _witness(info)
+
+
+def _hash(path: Path, key: str, before: tuple[int, ...]) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if _witness(os.fstat(fd)) == before:
+            digest = file_digest(stream, "sha256").hexdigest()
+            if _witness(os.fstat(fd)) == before == _identity(path, key):
+                return digest
+    raise StaleOutputsError(key, f"{path} changed during verification")
+
+
+def _seal_artifacts(row: dict, output_bytes: int) -> str:
+    key = row["artifact_key"]
+    sealed = {}
+    for artifact, _ in _expected_artifacts(row):
+        witness = _identity(artifact.temp, key)
+        sealed[artifact.kind] = (_hash(artifact.temp, key, witness), witness)
+    if sum(witness[2] for _, witness in sealed.values()) != output_bytes:
+        raise StaleOutputsError(key, "artifact sizes differ before publication")
+    return json.dumps(sealed, separators=(",", ":"))
+
+
+def _expected_artifacts(row: dict) -> list[tuple[Artifact, int]]:
+    artifacts = _artifacts(row)
+    expected = {"python", "manifests"} if row["language"] == "Python" else {"manifests"}
+    if {artifact.kind for artifact, _ in artifacts} != expected:
+        raise StaleOutputsError(
+            row["artifact_key"], "checkpoint lacks expected artifact paths"
+        )
+    return artifacts
+
+
+def _integrity(row: dict, artifacts: list[tuple[Artifact, int]]) -> dict:
+    encoded = row["output_integrity"]
+    key = row["artifact_key"]
+    if encoded is None:
+        raise StaleOutputsError(key, "legacy output has no artifact SHA-256 digests")
     try:
-        return artifact.validate(path, rows, provenance)
-    except FileNotFoundError, ValueError:
-        return 0
+        records = json.loads(encoded)
+        if not isinstance(records, dict) or records.keys() != {
+            artifact.kind for artifact, _ in artifacts
+        }:
+            raise ValueError
+        for digest, witness in records.values():
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or len(bytes.fromhex(digest)) != 32
+                or not isinstance(witness, list)
+                or len(witness) != 5
+                or any(type(value) is not int for value in witness)
+            ):
+                raise ValueError
+    except ValueError, TypeError:
+        raise StaleOutputsError(key, "invalid artifact SHA-256 checkpoint") from None
+    return records
 
 
-def _settle(row: dict, artifacts: list[tuple[Artifact, int]]) -> bool:
-    if len(artifacts) != (2 if row["language"] == "Python" else 1):
-        return False
+def _mismatch(
+    artifact: Artifact, path: Path, rows: int, provenance: str
+) -> StaleOutputsError:
+    reason = f"{path} SHA-256 differs from checkpoint"
+    try:
+        artifact.validate(path, rows, provenance)
+    except StaleOutputsError as error:
+        reason += f" ({error.reason})"
+    except OSError, ValueError, pa.ArrowException:
+        pass
+    return StaleOutputsError(artifact.key, reason)
+
+
+def _check_artifacts(
+    row: dict, *, recover: bool = False, full: bool = False
+) -> tuple[str | None, list[Path]]:
+    key = row["artifact_key"]
+    artifacts = _expected_artifacts(row)
+    integrity = _integrity(row, artifacts)
     committing = row["status"] == "COMMITTING"
     promote = []
+    missing = []
+    changed = False
     total = 0
-    provenance = row["output_provenance"]
     for artifact, rows in artifacts:
-        size = _valid_size(artifact, artifact.final, rows, provenance)
-        if not size and committing:
-            size = _valid_size(artifact, artifact.temp, rows, provenance)
-            promote.append(artifact)
-        if not size:
-            return False
-        total += size
+        path = artifact.final
+        try:
+            try:
+                witness = _identity(path, key)
+            except FileNotFoundError:
+                if not committing:
+                    raise
+                path = artifact.temp
+                witness = _identity(path, key)
+                promote.append(artifact)
+        except FileNotFoundError:
+            missing.append(artifact.final)
+            continue
+        except OSError:
+            raise StaleOutputsError(key, f"could not stat {path}") from None
+        digest, previous = integrity[artifact.kind]
+        same_file = tuple(previous) == witness
+        if full or not same_file:
+            try:
+                actual = _hash(path, key, witness)
+            except OSError:
+                raise StaleOutputsError(key, f"could not verify {path}") from None
+            if actual != digest:
+                raise _mismatch(artifact, path, rows, row["output_provenance"])
+            if not same_file:
+                integrity[artifact.kind][1] = witness
+                changed = True
+        total += witness[2]
+    if missing:
+        return None, missing
     if total != row["output_bytes"]:
-        return False
-    if committing:
+        raise StaleOutputsError(key, "artifact sizes differ from checkpoint")
+    if recover and committing:
         publish(promote)
+        # A rename can change ctime. Keep the checked witness; the next reuse
+        # will rehash a promoted file rather than trust a new, unchecked identity.
         # The last process might have died just after renaming a file.
         for directory in {artifact.final.parent for artifact, _ in artifacts}:
             sync_directory(directory)
-    return True
+    return json.dumps(integrity, separators=(",", ":")) if changed else None, []
 
 
-def validate_completed(row: dict) -> None:
-    if not _settle(row, _artifacts(row)):
-        raise StaleOutputsError(
-            row["artifact_key"], "completed artifacts do not match the checkpoint"
-        )
+def _archive_outputs(row: dict) -> None:
+    archives = {}
+    for artifact, _ in _artifacts(row):
+        for path in (artifact.temp, artifact.final):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            archive = archives.get(path.parent)
+            if archive is None:
+                archive = Path(mkdtemp(prefix=".stale-shard-", dir=path.parent))
+                sync_directory(path.parent)
+                archives[path.parent] = archive
+            path.rename(archive / f"{path.name}.saved")
+            sync_directory(archive)
+            sync_directory(path.parent)
+
+
+def _finish_requeue(state: State, row: dict) -> None:
+    _archive_outputs(row)
+    if row["cache_path"]:
+        cached = Path(row["cache_path"])
+        remove_owned(cached, part_path(cached))
+    state.reset(row["artifact_key"], "PENDING")
 
 
 def _reconcile(
@@ -93,19 +223,33 @@ def _reconcile(
         key, status = row["artifact_key"], row["status"]
         cached = Path(row["cache_path"]) if row["cache_path"] else None
         artifacts = _artifacts(row)
+        if status == "REQUEUEING":
+            _finish_requeue(state, row)
+            continue
+        if (
+            row["active"]
+            and status not in {"COMMITTING", "COMPLETED"}
+            and config.dataset.local_dir is None
+            and not _has_source_version(row["source_version"])
+        ):
+            stale[key] = StaleOutputsError(
+                key,
+                f"bucket shard {row['remote_path']} has no source version; rediscover it",
+            )
+            continue
         settled = False
         if status in {"COMMITTING", "COMPLETED"}:
-            if not row["active"] and row["output_provenance"] is None:
-                # Do not garbage-collect outputs from a legacy study.
-                continue
-            if row["active"]:
-                try:
-                    require_provenance(config, shard_from_row(row), row)
-                    settled = _settle(row, artifacts)
-                except StaleOutputsError as exc:
+            try:
+                require_provenance(config, shard_from_row(row), row)
+                updated, missing = _check_artifacts(row, recover=bool(row["active"]))
+            except StaleOutputsError as exc:
+                if row["active"]:
                     stale[key] = exc
-                    # Reuse will fail explicitly; incompatible files stay in place.
-                    continue
+                # Do not remove corrupt, legacy, or incompatible files.
+                continue
+            if updated is not None and row["active"]:
+                state._save_integrity(key, updated)
+            settled = not missing
         if not row["active"] or status == "FAILED":
             removed += remove_owned(
                 *(path for a, _ in artifacts for path in (a.temp, a.final))

@@ -123,7 +123,16 @@ def recover(source, visitor):
                     recovered = True
                     visitor.visit(parsed)
                     return
-            visitor.scoped(node.named_children, (), walk)
+            body = node.child_by_field_name("body")
+            if body is None:
+                visitor.scoped(node.named_children, (), walk)
+                return
+            for child in node.named_children:
+                if child != body:
+                    walk(child)
+            visitor.scoped(
+                (body,), (), walk, lexical=True, class_body=kind == "class_definition"
+            )
             return
         for child in node.named_children:
             walk(child)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,7 +16,7 @@ from analyzer.analytics.aggregation import _load_resolution_evidence
 from analyzer.analytics.export import write_outputs
 from analyzer.analytics.generation import (
     AGGREGATION_VERSION,
-    diagnostic_directory,
+    publish_diagnostics,
     report_directory,
 )
 from analyzer.analytics.queries import GROUP_INPUTS, GROUP_TABLES
@@ -318,23 +318,22 @@ def _package_group(connection: duckdb.DuckDBPyConnection) -> None:
     connection.execute(f"CREATE TEMP TABLE package_repos AS {_PACKAGE_REPOS}")
 
 
-def scope_key(path: dict[str, list[list[str | None]]]) -> str:
-    return sha256(json.dumps(path, sort_keys=True).encode()).hexdigest()[:20]
+_REFERENCE_QUERIES = (
+    (
+        "top_modules",
+        "SELECT root_module, is_relative, repository_count FROM read_parquet(?)",
+        "SELECT root_module, is_relative, sum(repositories)::BIGINT FROM audit_root_counts GROUP BY 1, 2",
+    ),
+    (
+        "top_third_party",
+        "SELECT package, repository_count FROM read_parquet(?)",
+        "SELECT package, repository_count FROM sensitivity WHERE scenario = 'baseline'",
+    ),
+)
 
 
 def _compare_reference(connection: duckdb.DuckDBPyConnection, directory: Path) -> None:
-    for metric, expected, observed in (
-        (
-            "top_modules",
-            "SELECT root_module, is_relative, repository_count FROM read_parquet(?)",
-            "SELECT root_module, is_relative, sum(repositories)::BIGINT FROM audit_root_counts GROUP BY 1, 2",
-        ),
-        (
-            "top_third_party",
-            "SELECT package, repository_count FROM read_parquet(?)",
-            "SELECT package, repository_count FROM sensitivity WHERE scenario = 'baseline'",
-        ),
-    ):
+    for metric, expected, observed in _REFERENCE_QUERIES:
         (difference,) = connection.execute(
             f"""
             WITH expected AS ({expected}), observed AS ({observed})
@@ -360,9 +359,7 @@ def audit(
     paths = state.completed_outputs()
     if not paths["python"]:
         raise ValueError("Audit requires at least one completed Python shard")
-    shards = state.status()
     inputs = state.completed_provenance()
-    available = read_plan(config, inventory)["available"] if inventory else {}
     scope = {
         kind: sorted(
             [
@@ -375,31 +372,63 @@ def audit(
         for kind in ("python", "manifests")
     }
     root = config.storage.analytics_dir
-    output = root / "diagnostics"
-    try:
-        snapshot = report_directory(root)
-    except FileNotFoundError:
-        snapshot = None
-    if snapshot is not None:
-        metadata = json.loads((snapshot / "metadata.json").read_text(encoding="utf-8"))
-        if (
-            metadata["inputs"] == inputs
-            and metadata["sample_sha256"] is None
-            and metadata["aggregation_version"] == AGGREGATION_VERSION
-            and metadata["settings"]["sensitivity_limits"]
-            == config.analytics.sensitivity_limits
-        ):
-            output = diagnostic_directory(root, snapshot)
+    snapshot = report_directory(root)
+    metadata = json.loads((snapshot / "metadata.json").read_bytes())
+    if (
+        metadata.get("inputs") != inputs
+        or metadata.get("sample_sha256") is not None
+        or metadata.get("aggregation_version") != AGGREGATION_VERSION
+        or metadata.get("settings", {}).get("sensitivity_limits")
+        != config.analytics.sensitivity_limits
+    ):
+        raise ValueError(
+            "Audit requires current, unsampled core reports for the same inputs "
+            "and sensitivity limits; run aggregate --mode core."
+        )
+    reference_digests = {}
     if reference is not None:
         if reference.resolve() == root.resolve():
-            reference = snapshot if snapshot is not None else reference
-        else:
-            try:
-                reference = report_directory(reference)
-            except FileNotFoundError:
-                pass  # An explicitly supplied legacy or pinned report directory.
-    history_root = root / "diagnostics" / "history" / AGGREGATION_VERSION
-    history = history_root / scope_key(scope)
+            reference = snapshot
+        elif (reference / "CURRENT").exists():
+            reference = report_directory(reference)
+        # An explicitly supplied directory may be a historical study snapshot.
+        for name, _, _ in _REFERENCE_QUERIES:
+            with (reference / f"{name}.parquet").open("rb") as stream:
+                reference_digests[name] = file_digest(stream, "sha256").hexdigest()
+    available = read_plan(config, inventory)["available"] if inventory else {}
+    completed: dict[str, int] = {}
+    for row in state.status():
+        language = row["language"]
+        completed[language] = completed.get(language, 0) + (
+            row["status"] == "COMPLETED"
+        )
+    coverage = [
+        (language, completed.get(language, 0), available.get(language))
+        for language in sorted(completed.keys() | available.keys())
+    ]
+
+    def build(output: Path, previous: Path | None) -> None:
+        _write_audit(config, paths, output, coverage, reference, previous)
+
+    return publish_diagnostics(
+        root,
+        snapshot,
+        {"scope": scope, "coverage": coverage, "reference_sha256": reference_digests},
+        build,
+        lambda history: _compatible_predecessor(history, scope),
+        retain_generations=config.analytics.retain_generations,
+        max_report_bytes=config.analytics.max_report_bytes,
+    )
+
+
+def _write_audit(
+    config: Config,
+    paths: dict[str, list[Path]],
+    output: Path,
+    coverage: list[tuple[str, int, int | None]],
+    reference: Path | None,
+    previous: Path | None,
+) -> None:
     with database(config) as connection:
         prepare_audit(connection, paths)
         (files, expanded, differences) = connection.execute(_ORACLE).fetchone()
@@ -431,19 +460,7 @@ def audit(
         )
         connection.executemany(
             "INSERT INTO audit_coverage VALUES (?, ?, ?)",
-            [
-                (
-                    language,
-                    sum(
-                        row["language"] == language and row["status"] == "COMPLETED"
-                        for row in shards
-                    ),
-                    available.get(language),
-                )
-                for language in sorted(
-                    {row["language"] for row in shards} | available.keys()
-                )
-            ],
+            coverage,
         )
         queries = {
             "dataset_coverage": "SELECT *, 100.0 * completed_shards / nullif(available_shards, 0) AS share_pct FROM audit_coverage ORDER BY language",
@@ -464,54 +481,51 @@ def audit(
             {output / f"{name}.parquet": sql for name, sql in queries.items()},
             "parquet",
         )
-        write_outputs(
-            connection,
-            {
-                history
-                / "ranks.parquet": "SELECT package, repository_count, position, share_pct FROM sensitivity WHERE scenario = 'baseline'"
-            },
-            "parquet",
-        )
-        temp = history / "scope.json.tmp"
-        temp.write_text(json.dumps(scope) + "\n", encoding="utf-8")
-        temp.replace(history / "scope.json")
-        write_history(connection, history_root, output, scope)
-    return output
+        _write_history(connection, output, previous, len(paths["python"]))
 
 
-def _compatible_history(directory: Path, current: dict) -> list[tuple[int, Path]]:
-    snapshots = {}
+def _compatible_predecessor(
+    history: list[tuple[Path, dict]], current: dict
+) -> Path | None:
     manifests = {tuple(key) for key in current["manifests"]}
     python = {tuple(key) for key in current["python"]}
-    for file in directory.glob("*/scope.json"):
-        scope = json.loads(file.read_text(encoding="utf-8"))
-        shard_set = frozenset(tuple(key) for key in scope["python"])
+    best = None
+    best_key = (-1, [])
+    for path, metadata in history:
+        scope = metadata["scope"]
+        shard_set = {tuple(key) for key in scope["python"]}
         if (
             manifests == {tuple(key) for key in scope["manifests"]}
             and shard_set <= python
         ):
-            snapshots[shard_set] = file.with_name("ranks.parquet")
-    chain = []
-    until = frozenset(python)
-    while until in snapshots:
-        chain.append((len(until), snapshots[until]))
-        until = max(
-            (key for key in snapshots if key < until),
-            key=lambda key: (len(key), sorted(key)),
-            default=frozenset(),
-        )
-    return list(reversed(chain))
+            key = (len(shard_set), sorted(shard_set))
+            if key > best_key:
+                best_key = key
+                best = path
+    return best
 
 
-def write_history(
-    connection: duckdb.DuckDBPyConnection, history_root: Path, output: Path, scope: dict
+def _write_history(
+    connection: duckdb.DuckDBPyConnection,
+    output: Path,
+    previous: Path | None,
+    python_shards: int,
 ) -> None:
-    history = _compatible_history(history_root, scope)
-    unions = " UNION ALL ".join(
-        f"SELECT {size} AS python_shards, * FROM read_parquet({sql_string(path)})"
-        for size, path in history
-    )
-    connection.execute(f"CREATE TEMP VIEW audit_trajectory AS {unions}")
+    # Carry forward the verified prefix even when its source generation is pruned.
+    # For the same scope, replace its final stage with the current computation.
+    prefix = ""
+    if previous is not None:
+        prefix = (
+            "SELECT * FROM read_parquet("
+            f"{sql_string(previous / 'trajectory.parquet')}, hive_partitioning=false) "
+            f"WHERE python_shards < {python_shards} UNION ALL "
+        )
+    connection.execute(f"""
+        CREATE TEMP VIEW audit_trajectory AS
+        {prefix}
+        SELECT {python_shards} AS python_shards, package, repository_count, position, share_pct
+        FROM sensitivity WHERE scenario = 'baseline'
+    """)
     write_outputs(
         connection,
         {

@@ -7,14 +7,16 @@ from collections.abc import Callable
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from itertools import count
+from shutil import disk_usage
 from time import monotonic
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
 
 from analyzer.dataset.downloader import DownloadError
-from analyzer.dataset.reader import source_batches
+from analyzer.dataset.reader import OversizedInputRecord, source_batches
 from analyzer.pipeline.metrics import RunStats
 from analyzer.pipeline.scheduler import HEARTBEAT, Input, Prefetch
 from analyzer.pipeline.worker import ParserDeadline, ParserPool
@@ -34,16 +36,34 @@ if TYPE_CHECKING:
 
 
 Progress = Callable[[dict[str, int | float | None]], None]
+DiskCheck = Callable[[], None]
 _INPUT_ERRORS = (DownloadError, ValueError, OSError, pa.ArrowException)
 
 
 def _disk_full(exc: BaseException) -> bool:
     return (
-        isinstance(exc, OSError)
+        isinstance(exc, IngestionBudgetExceeded)
+        or isinstance(exc, OSError)
         and exc.errno in {errno.ENOSPC, errno.EDQUOT}
         or isinstance(exc, sqlite3.Error)
         and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
     )
+
+
+class IngestionBudgetExceeded(OSError):
+    pass
+
+
+def _check_disk(config: Config, existing_bytes: int, writer: ResultWriter) -> None:
+    for path in (config.storage.output_dir, config.storage.cache_dir):
+        if (
+            disk_usage(path if path.exists() else path.parent).free
+            < config.storage.min_free_bytes
+        ):
+            raise IngestionBudgetExceeded("minimum free disk reserve reached")
+    pending = sum(a.temp.stat().st_size for a in writer.artifacts if a.temp.exists())
+    if existing_bytes + pending > config.storage.max_output_bytes:
+        raise IngestionBudgetExceeded("persistent output budget reached")
 
 
 @dataclass(slots=True)
@@ -112,6 +132,7 @@ def _parse_shard(
     writer: ResultWriter,
     stats: RunStats,
     report: Callable[[], None],
+    check_disk: DiskCheck,
 ) -> tuple[int, int]:
     queue: deque[_PendingBatch] = deque()
     sequences = count(1)
@@ -126,14 +147,19 @@ def _parse_shard(
             source_rows = rows
 
         def write(batch: SourceBatch, parsed: list) -> None:
+            nonlocal last_disk_check
             start = monotonic()
             writer.write(batch, parsed)
+            if monotonic() - last_disk_check >= HEARTBEAT:
+                check_disk()
+                last_disk_check = monotonic()
             stats.write_seconds += monotonic() - start
             stats._live_rows = writer.rows
             stats._live_failed = writer.failed_rows
             stats._live_partial = writer.partial_rows
             stats._live_bytes += batch.source_bytes
             queue.popleft()
+            stats.inflight_bytes -= batch.retained_bytes
             stats.inflight_batches = len(queue)
             report()
 
@@ -163,6 +189,8 @@ def _parse_shard(
                     )
                 write(batch, parsed)
 
+        last_disk_check = monotonic()
+        check_disk()
         with (
             writer,
             closing(source_batches(job.path, config, on_footer=read_footer)) as batches,
@@ -172,6 +200,8 @@ def _parse_shard(
                     while (
                         not exhausted
                         and len(queue) < config.processing.max_inflight_batches
+                        and stats.inflight_bytes + config.processing.max_batch_bytes
+                        <= config.processing.max_inflight_bytes
                     ):
                         pool.check_deadlines()
                         start = monotonic()
@@ -180,8 +210,14 @@ def _parse_shard(
                         if batch is None:
                             exhausted = True
                             break
+                        if batch.retained_bytes > config.processing.max_batch_bytes:
+                            raise OversizedInputRecord(
+                                "Input batch exceeds its retained-memory budget; "
+                                "increase processing.max_batch_bytes and max_inflight_bytes, then retry-failed"
+                            )
                         pending = _PendingBatch(next(sequences), batch)
                         queue.append(pending)
+                        stats.inflight_bytes += batch.retained_bytes
                         if len(batch.rejected) < batch.metadata.num_rows:
                             pending.future = pool.submit(
                                 job.shard.language, batch.sources, pending.sequence
@@ -201,15 +237,18 @@ def _parse_shard(
                     recover(error)
             start = monotonic()
             writer.finish(provenance, source_rows)
+            check_disk()
             stats.write_seconds += monotonic() - start
         start = monotonic()
         output_bytes = writer.verify_and_sync()
+        check_disk()
         stats.write_seconds += monotonic() - start
         return output_bytes, stats._live_bytes
     finally:
         stats.parse_seconds += monotonic() - parsing_since
         stats._parsing_since = None
         stats.inflight_batches = 0
+        stats.inflight_bytes = 0
 
 
 def run(
@@ -290,9 +329,17 @@ def run(
                 report(force=True)
                 continue
             prefetch.fill()
+            config.storage.output_dir.mkdir(parents=True, exist_ok=True)
             python, manifests = artifact_paths(config, job.key, job.shard.language)
+            existing_bytes = sum(
+                f.stat().st_size
+                for f in config.storage.output_dir.rglob("*")
+                if f.is_file() and f.suffix != ".tmp"
+            )
+
             for attempt in range(2):
                 writer = ResultWriter(job.key, python, manifests, config)
+                check_disk = partial(_check_disk, config, existing_bytes, writer)
                 state.processing(job.key, python, manifests)
                 start = monotonic()
                 if pool is None:
@@ -303,7 +350,7 @@ def run(
                 error = None
                 try:
                     output_bytes, source_bytes = _parse_shard(
-                        config, job, pool, writer, stats, report
+                        config, job, pool, writer, stats, report, check_disk
                     )
                 except BrokenProcessPool:
                     remove_owned(*(artifact.temp for artifact in writer.artifacts))
@@ -321,7 +368,11 @@ def run(
                     # the previous pool. Drop it so the next shard starts clean.
                     pool.close(abort=True)
                     pool = None
-                    error = f"Shard processing failed ({type(exc).__name__})"
+                    error = (
+                        str(exc)
+                        if isinstance(exc, OversizedInputRecord)
+                        else f"Shard processing failed ({type(exc).__name__})"
+                    )
                 finally:
                     stats._live_rows = stats._live_failed = stats._live_partial = (
                         stats._live_bytes
@@ -359,6 +410,10 @@ def run(
         if not _disk_full(exc):
             raise
         stats.blocked = max(1, stats.total - stats.completed - stats.failed)
+        if isinstance(exc, IngestionBudgetExceeded):
+            stats.blocked_reason = str(exc)
+        else:
+            stats.blocked_reason = "disk full"
     finally:
         try:
             if pool is not None:

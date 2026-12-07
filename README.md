@@ -33,7 +33,7 @@ uv run analyzer --set analytics.repo_groups=32 aggregate
 
 - Буфер исходников резервируется до загрузки. HTTP-загрузка использует Bucket resolve без Xet-кэша; лимит учитывает временные `.part` и оставшиеся исходники. Недостаток места приостанавливает обработку; освободите место и выполните `resume`. Шард больше заданного лимита требует явного увеличения лимита.
 - Python и манифесты пишутся потоково в ZSTD Parquet. `repo_ids` остаётся массивом. SQLite хранит каталог шардов и контрольные точки. При восстановлении публикуются только проверенные наборы выходных файлов; исходник удаляется после записи контрольной точки. Аналитика читает только результаты со статусом `COMPLETED`.
-- `batch_rows` ограничивает Arrow-чтение; `max_batch_bytes` ограничивает исходники, передаваемые пулу, а `max_inflight_batches` — число таких батчей. Декодирование страницы Parquet, массивы `repo_ids`, AST и сериализация требуют дополнительной памяти. `max_source_bytes` и `parse_timeout_seconds` ограничивают разбор отдельного файла; пропуски не исчезают из знаменателя покрытия.
+- `batch_rows` ограничивает строки в батче, `max_batch_bytes` — удерживаемые Arrow-буферы (включая `repo_ids`) и Python-строки, `max_inflight_batches` и `max_inflight_bytes` — очередь. Строка, чьи ассоциации не вмещаются в батч, останавливает обработку шарда с явной ошибкой; списки не обрезаются. Память декодера, IPC и воркеров дополнительно ограничивает cgroup.
 - `analytics.repo_groups` позволяет агрегировать по непересекающимся стабильным группам репозиториев, снижая объём промежуточных данных за счёт повторного сканирования Parquet. `memory_limit` и `max_temp_directory_size` настраивают DuckDB; оставляйте дополнительное место для итоговых отчётов.
 - `storage.row_group_rows` и `storage.row_group_bytes` ограничивают буфер каждой выходной таблицы независимо от входных батчей. Один слишком большой неделимый ряд записывается отдельно. Размер `results`, поколений аналитики и spill учитывается отдельно от лимита кэша.
 - Текущие результаты включают схему и число строк из входного footer, версию источника и парсера, версию выходной схемы и отпечаток настроек разбора. Старые результаты без этих сведений нельзя использовать как актуальные; для нового прогона заведите отдельное состояние и каталог результатов.
@@ -54,7 +54,9 @@ uv run analyzer benchmark --workers 8,16,24,28,32 --limit-shards 2
 
 ## Отчёты и выборка
 
-`aggregate` публикует отчёты в `data/analytics/generations/<id>/` и только после успешной записи всего набора атомарно обновляет `CURRENT`. SQL-клиенты, `export` и дашборд должны читать отчёты из одного поколения. По умолчанию в дашборде видны исходные имена импортов; эвристическое и подкреплённое декларациями сопоставления разнесены. Декларация не доказывает выполнение импорта.
+`aggregate --mode core` строит покрытие, импорты, stdlib, сопоставления по силе свидетельства и декларации. `aggregate --mode extended` независимо строит co-occurrence, символы и расхождения. `audit` публикует диагностику отдельно для совпадающего поколения core. Каждая операция переключает свой указатель атомарно только после проверки полного комплекта. Сбой аналитики не затрагивает результаты разбора.
+
+`analytics.max_cooccurrence_pairs` ограничивает точную сумму `k(k−1)/2` по репозиториям до построения пар, а не обрезает рейтинги. `analytics.max_report_bytes` и `analytics.retain_generations` ограничивают каждую линию публикации, прежнее активное поколение сохраняется до успешного переключения. Дашборд по умолчанию показывает исходные имена импортов. Эвристика, структурное совпадение с декларацией и подтверждение пути — разные свидетельства. У источника Python/TOML путей нет.
 
 ```sh
 uv run analyzer sample --size 1000000 --seed 42 --output data/million.parquet
@@ -76,6 +78,63 @@ uv run --extra dashboard streamlit run src/analyzer/dashboard.py \
 Откройте `http://127.0.0.1:8501`. Укажите в `--reports-dir` корневой каталог аналитики с `CURRENT`, а не отдельный файл или смешанный набор отчётов. Дашборд читает готовые Parquet: скачивание и агрегация при открытии не запускаются.
 
 Чтобы открыть статистику по выборке, сначала агрегируйте её с `analyzer aggregate --sample` в отдельный `storage.analytics_dir`, а затем укажите этот каталог дашборду. Сам файл `sample.parquet` не содержит сводок.
+
+## Подготовка и возобновление production
+
+`init` фиксирует версии 401 Python и 38 TOML шардов из метаданных, не скачивая Parquet. `data/production` изолирован от `data/seed42-study`. Старые результаты без новых отпечатка реализации, схемы и контрольных сумм остаются историческими. Эти входы будут обработаны заново в штатной очереди, без повторения эксперимента.
+
+Без загрузки исходников:
+
+В этом рабочем каталоге подтверждённый отчёт сохранён в `data/toml-validation-measured/measurements/toml-validation.json`. При новой штатной проверке используйте её отчёт из `data/toml-validation/measurements/`.
+
+```sh
+TOML_REPORT=data/toml-validation-measured/measurements/toml-validation.json
+uv run analyzer --config config.production.toml init
+uv run python -m analyzer.production --config config.production.toml ingest \
+  --toml-measurements "$TOML_REPORT" \
+  --budget-only
+```
+
+После принятия решения запустите **один** workflow. Та же команда возобновляет его. Порог памяти дерева по PSS — 26 ГиБ, жёсткий лимит cgroup — 28 ГиБ без swap. После 50/100/200/401 Python-шардов и 38 TOML-шардов рабочий процесс проверяет артефакты, производительность и оставшийся диск; отчёты сохраняются в `data/production/measurements/`. Необязательный `--core-at-checkpoints` запускает core отдельно; даже с ним ошибка аналитики не останавливает ingestion.
+
+```sh
+systemd-run --user --scope -p MemoryMax=28G -p MemorySwapMax=0 \
+  uv run python -m analyzer.production --config config.production.toml ingest \
+  --toml-measurements "$TOML_REPORT"
+```
+
+`status` использует тот же checkpoint: во время работающего этапа он занят. После завершения этапа или остановки:
+
+```sh
+uv run analyzer --config config.production.toml status
+uv run analyzer --config config.production.toml verify
+uv run analyzer --config config.production.toml verify --artifact-key KEY
+uv run analyzer --config config.production.toml requeue-invalid KEY
+systemd-run --user --scope -p MemoryMax=28G -p MemorySwapMax=0 \
+  uv run analyzer --config config.production.toml retry-failed --language Python --limit-shards 1
+```
+
+`verify` хеширует файлы полностью. При обычном возобновлении повторно хешируются только новые или изменившиеся файлы, по размеру, inode и временным меткам. `requeue-invalid` архивирует файлы указанного несовместимого или повреждённого шарда и не трогает валидные. `retry-failed` повторяет явно неуспешные шарды после исправления причины. Затем возобновите workflow.
+
+Аналитика независима от ingestion. Не запускайте их одновременно. Если поколение повреждено, остановите читателей и издателей, переместите **только указанный** каталог поколения в архив и повторите соответствующую сборку.
+
+```sh
+systemd-run --user --scope -p MemoryMax=28G -p MemorySwapMax=0 \
+  uv run python -m analyzer.production --config config.production.toml reports --mode core
+systemd-run --user --scope -p MemoryMax=28G -p MemorySwapMax=0 \
+  uv run python -m analyzer.production --config config.production.toml reports --mode extended
+systemd-run --user --scope -p MemoryMax=28G -p MemorySwapMax=0 \
+  uv run python -m analyzer.production --config config.production.toml reports --mode diagnostic
+uv run analyzer --config config.production.toml verify --mode core
+uv run analyzer --config config.production.toml export --mode core --format csv
+```
+
+Изолированная проверка трёх TOML-шардов:
+
+```sh
+systemd-run --user --scope -p MemoryMax=28G -p MemorySwapMax=0 \
+  uv run python -m analyzer.production --config config.toml-validation.toml validate-toml
+```
 
 ## Аудит качества данных
 

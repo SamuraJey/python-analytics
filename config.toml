@@ -13,6 +13,7 @@ workers = 24
 batch_rows = 1024
 max_batch_bytes = 16777216
 max_inflight_batches = 48
+max_inflight_bytes = 268435456
 max_source_bytes = 5242880
 parse_timeout_seconds = 5
 
@@ -25,6 +26,8 @@ analytics_dir = "./data/analytics"
 manifest_path = "./data/dataset_manifest.json"
 row_group_rows = 32768
 row_group_bytes = 67108864
+max_output_bytes = 42949672960
+min_free_bytes = 2147483648
 
 [analytics]
 threads = 16
@@ -32,4 +35,7 @@ memory_limit = "16GB"
 temp_directory = "./data/tmp"
 max_temp_directory_size = "10GB"
 repo_groups = 1
+max_cooccurrence_pairs = 100000000
+retain_generations = 2
+max_report_bytes = 2147483648
 sensitivity_limits = [1000, 10000]

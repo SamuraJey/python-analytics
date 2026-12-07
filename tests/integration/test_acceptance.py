@@ -22,23 +22,10 @@ import pytest
 from typer.testing import CliRunner
 
 from analyzer.analytics.generation import report_directory
+from analyzer.analytics.queries import CORE_REPORT_NAMES, EXTENDED_REPORT_NAMES
 from analyzer.cli import app
 from analyzer.dataset import discovery, downloader
 from analyzer.pipeline import worker
-
-REPORTS = {
-    "top_modules",
-    "top_submodules",
-    "top_stdlib",
-    "top_third_party",
-    "top_third_party_heuristic",
-    "top_third_party_declared",
-    "top_declared",
-    "module_symbols",
-    "package_cooccurrence",
-    "dependency_mismatch",
-    "coverage",
-}
 
 
 @pytest.fixture(scope="module")
@@ -282,7 +269,12 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
     analytics_dir = root / "analytics"
     call("aggregate")
     reports = report_directory(analytics_dir)
-    assert {file.stem for file in reports.glob("*.parquet")} == REPORTS
+    call("aggregate", "--mode", "extended")
+    extended = report_directory(analytics_dir, mode="extended")
+    assert {file.stem for file in extended.glob("*.parquet")} == set(
+        EXTENDED_REPORT_NAMES
+    )
+    assert {file.stem for file in reports.glob("*.parquet")} == set(CORE_REPORT_NAMES)
     modules = {
         row["root_module"]: row for row in read_rows(reports / "top_modules.parquet")
     }
@@ -323,13 +315,13 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
         row["package_a"] == "numpy"
         and row["package_b"] == "pandas"
         and row["repository_count"] == 2
-        for row in read_rows(reports / "package_cooccurrence.parquet")
+        for row in read_rows(extended / "package_cooccurrence.parquet")
     )
     assert any(
         row["root_module"] == "cv2"
         and row["status"] == "ambiguous"
         and row["repository_count"] == 1
-        for row in read_rows(reports / "dependency_mismatch.parquet")
+        for row in read_rows(extended / "dependency_mismatch.parquet")
     )
     coverage = {
         (row["scope"], row["status"]): row["count"]
@@ -339,15 +331,22 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
     assert coverage["completed_outputs", "python_observed"] == 6
     assert coverage["completed_outputs", "python_without_usable_parse"] == 1
 
-    ungrouped = {name: read_rows(reports / f"{name}.parquet") for name in REPORTS}
+    ungrouped = {
+        name: read_rows(reports / f"{name}.parquet") for name in CORE_REPORT_NAMES
+    }
     call("aggregate", overrides=("--set", "analytics.repo_groups=3"))
     reports = report_directory(analytics_dir)
-    for name in REPORTS - {"coverage"}:
+    for name in set(CORE_REPORT_NAMES) - {"coverage"}:
         assert read_rows(reports / f"{name}.parquet") == ungrouped[name], name
     for format in ("csv", "json", "parquet"):
         path = root / format
         call("export", "--format", format, "--output-dir", str(path))
-        assert {file.stem for file in path.glob(f"*.{format}")} == REPORTS
+        assert {file.stem for file in path.glob(f"*.{format}")} == set(
+            CORE_REPORT_NAMES
+        )
+    call("verify")
+    call("verify", "--mode", "core")
+    call("verify", "--mode", "extended")
 
     for name, groups in (("sample-a", 1), ("sample-b", 3)):
         call(

@@ -38,7 +38,11 @@ def disk_bytes(directory: Path) -> int:
 
 def _memory(process: psutil.Process) -> tuple[int, int, int, int]:
     total_pss = total_rss = worker_rss = workers = 0
-    for child in [process, *process.children(recursive=True)]:
+    try:
+        children = process.children(recursive=True)
+    except psutil.NoSuchProcess:
+        return 0, 0, 0, 0
+    for child in (process, *children):
         try:
             usage = child.memory_full_info()
             total_pss += getattr(usage, "pss", usage.rss)
@@ -88,11 +92,19 @@ def profile(
     stats["peak_study_bytes"] = initial
     start = monotonic()
     process = subprocess.Popen(command, start_new_session=True)
-    measured = psutil.Process(process.pid)
+    try:
+        measured = psutil.Process(process.pid)
+    except psutil.NoSuchProcess:
+        measured = None
     blocked = None
+    finished = False
     try:
         while True:
-            pss, rss, worker, count = _memory(measured)
+            pss, rss, worker, count = (
+                _memory(measured)
+                if measured is not None and not finished
+                else (0, 0, 0, 0)
+            )
             for key, value in zip(
                 tuple(stats)[:4], (pss, rss, worker, count), strict=True
             ):
@@ -114,11 +126,14 @@ def profile(
             if blocked:
                 _stop(process)
                 break
+            if finished:
+                break
             try:
                 process.wait(timeout=0.6)
             except subprocess.TimeoutExpired:
                 continue
-            break
+            # Measure the final files once more after the child exits.
+            finished = True
     finally:
         _stop(process)
     return {

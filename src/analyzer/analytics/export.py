@@ -4,7 +4,11 @@ from typing import TYPE_CHECKING
 
 from analyzer.analytics._database import database, sql_string
 from analyzer.analytics.generation import report_directory
-from analyzer.analytics.queries import REPORT_NAMES
+from analyzer.analytics.queries import (
+    CORE_REPORT_NAMES,
+    EXTENDED_REPORT_NAMES,
+    REPORT_NAMES,
+)
 
 if TYPE_CHECKING:
     import duckdb
@@ -46,23 +50,36 @@ def export(
     format: str,
     output_dir: Path | None = None,
     report: str | None = None,
+    mode: str | None = None,
 ) -> list[Path]:
     """Export one or all reports from the last successful aggregation."""
     if format not in _COPY_OPTIONS:
         raise ValueError(f"Unsupported report format: {format}")
     if report is not None and report not in REPORT_NAMES:
         raise ValueError(f"Unknown report: {report}")
+    if mode is None:
+        mode = "extended" if report in EXTENDED_REPORT_NAMES else "core"
+    if mode == "core":
+        inventory = CORE_REPORT_NAMES
+    elif mode == "extended":
+        inventory = EXTENDED_REPORT_NAMES
+    else:
+        raise ValueError(f"Unknown analytics mode: {mode}")
+    if report is not None and report not in inventory:
+        raise ValueError(f"Report {report} is not in the {mode} inventory")
     analytics_dir = config.storage.analytics_dir
     try:
-        snapshot = report_directory(analytics_dir)
+        snapshot = report_directory(analytics_dir, mode=mode)
     except FileNotFoundError as exc:
-        raise FileNotFoundError("Reports are unavailable; run aggregate first") from exc
+        raise FileNotFoundError(
+            f"{mode.capitalize()} reports are unavailable; run aggregate --mode {mode} first"
+        ) from exc
     if output_dir is None:
         directory = snapshot if format == "parquet" else analytics_dir
     else:
         directory = output_dir
     generation_root = (analytics_dir / "generations").resolve()
-    names = REPORT_NAMES if report is None else (report,)
+    names = inventory if report is None else (report,)
     outputs = [directory / f"{name}.{format}" for name in names]
     queries = {}
     for name, output in zip(names, outputs, strict=True):

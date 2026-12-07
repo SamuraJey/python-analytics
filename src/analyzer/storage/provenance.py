@@ -7,7 +7,10 @@ import platform
 from dataclasses import asdict
 from functools import cache
 from importlib.metadata import version
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+from analyzer.dataset.discovery import _has_source_version
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -20,13 +23,15 @@ if TYPE_CHECKING:
 PARSER_VERSION = 2
 OUTPUT_SCHEMA_VERSION = 1
 PROVENANCE_KEY = b"analyzer.provenance"
+_PARSER_PACKAGE = Path(__file__).resolve().parents[1] / "parsers"
 
 
 class StaleOutputsError(RuntimeError):
     def __init__(self, key: str, reason: str) -> None:
         self.reason = reason
         super().__init__(
-            f"Stale outputs for shard {key}: {reason}; existing files kept"
+            f"Stale outputs for shard {key}: {reason}; existing files kept. "
+            f"To rebuild invalid outputs, run: analyzer requeue-invalid {key}"
         )
 
 
@@ -43,6 +48,18 @@ def _parser_runtime() -> str:
             *(f"{name}={version(name)}" for name in dependencies),
         ]
     )
+
+
+@cache
+def _parser_package_fingerprint() -> str:
+    files = [
+        (
+            path.relative_to(_PARSER_PACKAGE).as_posix(),
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+        for path in sorted(_PARSER_PACKAGE.rglob("*.py"))
+    ]
+    return hashlib.sha256(_json(files).encode()).hexdigest()
 
 
 @cache
@@ -74,6 +91,7 @@ def _compatibility(config: Config, shard: Shard) -> dict:
     return {
         "source": {**asdict(shard), "location": location},
         "parser_version": f"{PARSER_VERSION};{_parser_runtime()}",
+        "parser_package_fingerprint": _parser_package_fingerprint(),
         "output_schema_version": OUTPUT_SCHEMA_VERSION,
         "output_schema_fingerprint": _output_schema_fingerprint(),
         "parse_config_fingerprint": hashlib.sha256(
@@ -98,6 +116,13 @@ def encode_provenance(
 
 def require_provenance(config: Config, shard: Shard, row: dict) -> dict:
     key = row["artifact_key"]
+    if config.dataset.local_dir is None and not _has_source_version(
+        shard.source_version
+    ):
+        raise StaleOutputsError(
+            key,
+            f"bucket shard {shard.remote_path} has no source version; rediscover it",
+        )
     encoded = row["output_provenance"]
     if encoded is None:
         raise StaleOutputsError(key, "legacy output has no source or parser provenance")

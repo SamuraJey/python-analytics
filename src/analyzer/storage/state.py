@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
+from analyzer.dataset.discovery import _has_source_version
 from analyzer.models import Shard
 from analyzer.storage.provenance import StaleOutputsError, require_provenance
 
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS shards (
     processing_seconds REAL,
     error TEXT,
     output_provenance TEXT,
+    output_integrity TEXT,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE UNIQUE INDEX IF NOT EXISTS active_shard ON shards(shard_id) WHERE active = 1;
@@ -109,12 +111,14 @@ class State:
             self._db.execute("PRAGMA journal_mode = WAL").close()
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.executescript(_SCHEMA)
-            columns = self._db.execute("PRAGMA table_info(shards)")
-            if not any(column["name"] == "output_provenance" for column in columns):
-                with self._db:
-                    self._db.execute(
-                        "ALTER TABLE shards ADD COLUMN output_provenance TEXT"
-                    )
+            columns = {
+                column["name"]
+                for column in self._db.execute("PRAGMA table_info(shards)")
+            }
+            with self._db:
+                for name in ("output_provenance", "output_integrity"):
+                    if name not in columns:
+                        self._db.execute(f"ALTER TABLE shards ADD COLUMN {name} TEXT")
             sync_directory(self._path.parent)
             self._resources = stack.pop_all()
         return self
@@ -124,6 +128,26 @@ class State:
 
     def register(self, shards: Iterable[Shard], languages: Iterable[str]) -> None:
         selected = set(languages)
+
+        def registrations() -> Iterable[tuple]:
+            for shard in shards:
+                if shard.language not in selected:
+                    continue
+                if self._config.dataset.local_dir is None and not _has_source_version(
+                    shard.source_version
+                ):
+                    raise ValueError(
+                        f"Bucket shard {shard.remote_path} has no source version"
+                    )
+                yield (
+                    artifact_key(shard),
+                    shard.shard_id,
+                    shard.remote_path,
+                    shard.language,
+                    shard.size_bytes,
+                    shard.source_version,
+                )
+
         with self._db:
             self._db.executemany(
                 "UPDATE shards SET active = 0 WHERE language = ? AND active = 1",
@@ -135,18 +159,7 @@ class State:
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(artifact_key) DO UPDATE SET active = 1
                 """,
-                (
-                    (
-                        artifact_key(shard),
-                        shard.shard_id,
-                        shard.remote_path,
-                        shard.language,
-                        shard.size_bytes,
-                        shard.source_version,
-                    )
-                    for shard in shards
-                    if shard.language in selected
-                ),
+                registrations(),
             )
 
     def records(self, *, active_only: bool = True) -> list[dict]:
@@ -166,10 +179,7 @@ class State:
 
     def completed_outputs(self) -> dict[str, list[Path]]:
         outputs: dict[str, list[Path]] = {"python": [], "manifests": []}
-        from analyzer.storage.recovery import validate_completed
-
         for row, _ in self._completed_rows():
-            validate_completed(row)
             if row["output_path"] is not None:
                 outputs["python"].append(Path(row["output_path"]))
             outputs["manifests"].append(Path(row["manifest_path"]))
@@ -181,18 +191,79 @@ class State:
             for row, provenance in self._completed_rows()
         ]
 
-    def _completed_rows(self) -> Iterable[tuple[dict, dict]]:
+    def _output_rows(self, key: str | None = None) -> Iterable[dict]:
+        query = """SELECT * FROM shards
+                   WHERE active = 1 AND status IN ('COMPLETED', 'COMMITTING')"""
+        args = ()
+        if key is not None:
+            query += " AND artifact_key = ?"
+            args = (key,)
         for record in self._db.execute(
-            """SELECT * FROM shards WHERE active = 1 AND status IN ('COMPLETED', 'COMMITTING')
-               ORDER BY language, remote_path, artifact_key"""
+            query + " ORDER BY language, remote_path, artifact_key", args
         ):
-            row = dict(record)
-            provenance = require_provenance(self._config, shard_from_row(row), row)
+            yield dict(record)
+
+    def _verify_output(self, row: dict, *, full: bool = False) -> dict:
+        from analyzer.storage.recovery import _check_artifacts
+
+        key = row["artifact_key"]
+        provenance = require_provenance(self._config, shard_from_row(row), row)
+        updated, missing = _check_artifacts(row, full=full)
+        if missing:
+            paths = ", ".join(map(str, missing))
+            raise StaleOutputsError(key, f"missing artifact: {paths}")
+        if updated is not None:
+            self._save_integrity(key, updated)
+        return provenance
+
+    def _completed_rows(self) -> Iterable[tuple[dict, dict]]:
+        for row in self._output_rows():
+            provenance = self._verify_output(row)
             if row["status"] == "COMMITTING":
                 raise StaleOutputsError(
                     row["artifact_key"], "publication could not be recovered"
                 )
             yield row, provenance
+
+    def verify_outputs(self, key: str | None = None) -> dict[str, StaleOutputsError]:
+        """Rehash active checkpoints, irrespective of their saved file identities."""
+        stale = {}
+        found = False
+        for row in self._output_rows(key):
+            found = True
+            try:
+                self._verify_output(row, full=True)
+            except StaleOutputsError as error:
+                stale[row["artifact_key"]] = error
+        if key is not None and not found:
+            raise ValueError(f"No active output checkpoint for shard {key}")
+        return stale
+
+    def requeue_invalid(self, key: str) -> None:
+        """Archive existing artifacts of one invalid active shard and make it pending."""
+        from analyzer.storage.recovery import _finish_requeue
+
+        record = self._db.execute(
+            "SELECT * FROM shards WHERE active = 1 AND artifact_key = ?", (key,)
+        ).fetchone()
+        if record is None or record["status"] not in {
+            "COMMITTING",
+            "COMPLETED",
+            "REQUEUEING",
+        }:
+            raise ValueError(f"No active output checkpoint for shard {key}")
+        if record["status"] != "REQUEUEING":
+            if key not in self.verify_outputs(key):
+                raise ValueError(f"Shard {key} has valid outputs; not requeued")
+            self.transition(key, "REQUEUEING")
+        _finish_requeue(self, dict(record))
+
+    def _save_integrity(self, key: str, integrity: str) -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE shards SET output_integrity = ? WHERE artifact_key = ?",
+                (integrity, key),
+            )
 
     def downloading(self, key: str, path: Path) -> None:
         with self._db:
@@ -220,11 +291,18 @@ class State:
         processing_seconds: float,
         provenance: str,
     ) -> None:
+        from analyzer.storage.recovery import _seal_artifacts
+
+        row = self._db.execute(
+            "SELECT * FROM shards WHERE artifact_key = ?", (key,)
+        ).fetchone()
+        integrity = _seal_artifacts(dict(row), output_bytes)
         with self._db:
             self._db.execute(
                 """UPDATE shards SET status = 'COMMITTING', processed_rows = ?, failed_rows = ?,
                    manifest_rows = ?, output_bytes = ?, processing_seconds = ?,
-                   output_provenance = ?, updated_at = CURRENT_TIMESTAMP WHERE artifact_key = ?""",
+                   output_provenance = ?, output_integrity = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE artifact_key = ?""",
                 (
                     rows,
                     failed_rows,
@@ -232,6 +310,7 @@ class State:
                     output_bytes,
                     processing_seconds,
                     provenance,
+                    integrity,
                     key,
                 ),
             )
@@ -250,7 +329,7 @@ class State:
                 """UPDATE shards SET status = ?, output_path = NULL, manifest_path = NULL,
                    cache_path = CASE WHEN ? = 'DOWNLOADED' THEN cache_path ELSE NULL END,
                    processed_rows = 0, failed_rows = 0, manifest_rows = 0, output_bytes = 0,
-                   processing_seconds = NULL, output_provenance = NULL,
+                   processing_seconds = NULL, output_provenance = NULL, output_integrity = NULL,
                    error = ?, updated_at = CURRENT_TIMESTAMP
                    WHERE artifact_key = ?""",
                 (status, status, error, key),

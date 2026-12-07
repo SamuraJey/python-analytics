@@ -90,10 +90,16 @@ class Manifest:
     def result(self):
         return {
             "manifest_type": self.manifest_type,
+            "manifest_identity": "structural",
             "parse_status": "partial" if self.partial else "success",
             "dependencies": self.dependencies,
         }
 
 
-def failure(manifest_type: str):
-    return {"manifest_type": manifest_type, "parse_status": "error", "dependencies": []}
+def failure(manifest_type: str, manifest_identity: str | None = None):
+    return {
+        "manifest_type": manifest_type,
+        "manifest_identity": manifest_identity,
+        "parse_status": "error",
+        "dependencies": [],
+    }

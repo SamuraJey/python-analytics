@@ -80,6 +80,17 @@ def _literal(node, values, depth=0):
     return _UNKNOWN
 
 
+def _signed_integer(node):
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        if isinstance(node.op, ast.USub):
+            sign = -1
+        node = node.operand
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return sign * node.value
+    return None
+
+
 def _parameters(args):
     for group in (args.posonlyargs, args.args, args.kwonlyargs):
         yield from (arg.arg for arg in group)
@@ -154,6 +165,7 @@ class Imports(ast.NodeVisitor):
             "TYPE_CHECKING": "typing.TYPE_CHECKING",
         }
         self.values = {}
+        self._class_enclosing = None
         self.type_checking = False
         self.collect_setup = collect_setup
 
@@ -225,16 +237,12 @@ class Imports(ast.NodeVisitor):
                         )
                     )
                     if level is not None:
-                        if (
-                            not isinstance(level, ast.Constant)
-                            or type(level.value) is not int
-                            # Bound synthetic padding from an integer literal,
-                            # not the length of a source-provided module path.
-                            or not 0 <= level.value <= 2048
-                        ):
+                        level = _signed_integer(level)
+                        # Bound synthetic padding, not the source path length.
+                        if level is None or not 0 <= level <= 2048:
                             path = ""
-                        elif level.value:
-                            path = "." * level.value + path
+                        elif level:
+                            path = "." * level + path
                             relative = True
                 self.add(path, None, "dynamic", relative)
         elif function in {"setuptools.setup", "distutils.core.setup"}:
@@ -363,9 +371,13 @@ class Imports(ast.NodeVisitor):
             self.values.pop(node.name, None)
 
     def _visit_comprehension(self, node):
+        first = node.generators[0]
+        self.visit(first.iter)
+
         def visit(child):
             if isinstance(child, ast.comprehension):
-                self.visit(child.iter)
+                if child is not first:
+                    self.visit(child.iter)
                 self.visit(child.target)
                 for condition in child.ifs:
                     self.visit(condition)
@@ -375,7 +387,7 @@ class Imports(ast.NodeVisitor):
         outputs = (
             (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)
         )
-        self.scoped((*node.generators, *outputs), (), visit)
+        self.scoped((*node.generators, *outputs), (), visit, lexical=True)
 
     visit_ListComp = _visit_comprehension
     visit_SetComp = _visit_comprehension
@@ -413,9 +425,7 @@ class Imports(ast.NodeVisitor):
         }
 
     def visit_FunctionDef(self, node):
-        for field, value in ast.iter_fields(node):
-            if field != "body":
-                self._visit_field(value)
+        self._visit_definition_header(node)
         self.aliases.pop(node.name, None)
         self.values.pop(node.name, None)
         self._visit_function_body(node.body, node.args)
@@ -432,15 +442,19 @@ class Imports(ast.NodeVisitor):
             bindings.visit(child)
         bindings.names.difference_update(bindings.outer)
         bindings.names.update(_parameters(args))
-        self.scoped(body, bindings.names, self.visit)
+        self.scoped(body, bindings.names, self.visit, lexical=True)
 
     def visit_ClassDef(self, node):
+        self._visit_definition_header(node)
+        self.scoped(node.body, (), self.visit, class_body=True)
         self.aliases.pop(node.name, None)
         self.values.pop(node.name, None)
+
+    def _visit_definition_header(self, node):
+        self._visit_field(node.decorator_list)
         for field, value in ast.iter_fields(node):
-            if field != "body":
+            if field not in {"body", "decorator_list"}:
                 self._visit_field(value)
-        self.scoped(node.body, (), self.visit)
 
     def _visit_field(self, value):
         if isinstance(value, ast.AST):
@@ -450,15 +464,27 @@ class Imports(ast.NodeVisitor):
                 if isinstance(child, ast.AST):
                     self.visit(child)
 
-    def scoped(self, nodes, names, visit):
-        aliases, values = self.aliases, self.values
-        self.aliases, self.values = aliases.copy(), values.copy()
-        for name in names:
-            self.aliases.pop(name, None)
-            self.values.pop(name, None)
-        for child in nodes:
-            visit(child)
-        self.aliases, self.values = aliases, values
+    def scoped(self, nodes, names, visit, *, lexical=False, class_body=False):
+        current = self.aliases, self.values
+        class_enclosing = self._class_enclosing
+        # Class attributes are visible during class execution, but a nested
+        # function, class body, or comprehension cannot close over them.
+        enclosing = (
+            class_enclosing
+            if class_enclosing is not None and (lexical or class_body)
+            else current
+        )
+        self._class_enclosing = enclosing if class_body else None
+        self.aliases, self.values = (bindings.copy() for bindings in enclosing)
+        try:
+            for name in names:
+                self.aliases.pop(name, None)
+                self.values.pop(name, None)
+            for child in nodes:
+                visit(child)
+        finally:
+            self.aliases, self.values = current
+            self._class_enclosing = class_enclosing
 
     def result(self):
         return self.imports, [

@@ -1,0 +1,15 @@
+[dataset]
+languages = ["TOML"]
+
+[storage]
+cache_dir = "data/toml-validation/cache"
+output_dir = "data/toml-validation/results"
+state_db = "data/toml-validation/state.sqlite"
+analytics_dir = "data/toml-validation/analytics"
+manifest_path = "data/toml-validation/dataset_manifest.json"
+min_free_bytes = 16106127360
+
+[analytics]
+temp_directory = "data/toml-validation/tmp"
+threads = 6
+memory_limit = "14GB"

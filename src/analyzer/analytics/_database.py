@@ -42,6 +42,7 @@ _EMPTY_PYTHON = """
 _EMPTY_MANIFESTS = """
     SELECT NULL::VARCHAR AS content_id, NULL::BIGINT[] AS repo_ids,
            NULL::VARCHAR AS manifest_type, NULL::VARCHAR AS parse_status,
+           NULL::VARCHAR AS manifest_identity,
            NULL::STRUCT(package VARCHAR, dependency_type VARCHAR,
                         is_direct BOOLEAN)[] AS dependencies
     WHERE FALSE

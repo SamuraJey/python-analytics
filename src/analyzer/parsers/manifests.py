@@ -76,7 +76,7 @@ def _lock(document, kind):
     manifest = Manifest(kind)
     packages = document.get("package", [])
     if not isinstance(packages, list):
-        return failure(kind)
+        return failure(kind, "structural")
     for package in packages:
         if not isinstance(package, dict) or "name" not in package:
             manifest.partial = True
@@ -173,9 +173,6 @@ def parse_toml(source):
         result = _lock(document, "uv.lock")
     else:
         return "success", []
-    # Syntax is known, but structure alone cannot establish the filename.
-    if result["parse_status"] == "success":
-        result["parse_status"] = "partial"
     return result["parse_status"], [result]
 
 

@@ -1,5 +1,8 @@
 import base64
+import json
+import os
 import sqlite3
+from hashlib import sha256
 from pathlib import Path
 
 import pyarrow as pa
@@ -9,6 +12,8 @@ import pytest
 from analyzer.config import Config, Storage
 from analyzer.dataset.reader import SourceBatch
 from analyzer.models import Shard
+from analyzer.storage import provenance as provenance_module
+from analyzer.storage import recovery
 from analyzer.storage.parquet import ResultWriter, artifact_paths, compact_file, publish
 from analyzer.storage.provenance import (
     PROVENANCE_KEY,
@@ -45,7 +50,12 @@ def _prepare(config, state):
     )
     provenance = encode_provenance(config, shard, source.schema, source.num_rows)
     writer = ResultWriter(key, python, manifests, config)
-    entry = {"manifest_type": "setup.py", "parse_status": "success", "dependencies": []}
+    entry = {
+        "manifest_type": "setup.py",
+        "manifest_identity": "structural",
+        "parse_status": "success",
+        "dependencies": [],
+    }
     with writer:
         for start in range(0, source.num_rows, 2):
             batch = source.slice(start, 2)
@@ -142,6 +152,147 @@ def test_incompatible_result_schema_is_not_reused_or_removed(tmp_path):
         with pytest.raises(StaleOutputsError, match="schema differs"):
             state.completed_outputs()
         assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("during_commit", [True, False])
+def test_corrupt_data_page_keeps_checkpoint_until_exact_requeue(
+    tmp_path, during_commit
+):
+    config = _config(tmp_path)
+    with State(config) as state:
+        shard, _, writer = _prepare(config, state)
+        key = artifact_key(shard)
+        python, manifest = writer.artifacts
+        # An independent connection can see both digests before any rename.
+        with sqlite3.connect(config.storage.state_db) as db:
+            [(status, integrity)] = db.execute(
+                "SELECT status, output_integrity FROM shards WHERE artifact_key = ?",
+                (key,),
+            )
+        assert status == "COMMITTING"
+        assert {name: record[0] for name, record in json.loads(integrity).items()} == {
+            artifact.kind: sha256(artifact.temp.read_bytes()).hexdigest()
+            for artifact in writer.artifacts
+        }
+        if not during_commit:
+            assert not reconcile(config, state)
+            state.completed_outputs()
+            with pytest.raises(ValueError, match="valid outputs"):
+                state.requeue_invalid(key)
+        path = python.temp if during_commit else python.final
+        manifest_path = manifest.temp if during_commit else manifest.final
+        before = path.stat()
+        original = path.read_bytes()
+        with pq.ParquetFile(path) as parquet:
+            chunk = parquet.metadata.row_group(0).column(0)
+            start = chunk.data_page_offset
+            end = (chunk.dictionary_page_offset or start) + chunk.total_compressed_size
+        corrupted = original[:start] + bytes(end - start) + original[end:]
+        path.write_bytes(corrupted)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        # All footer-only checks pass, but the first column cannot be decoded.
+        assert python.validate(path, writer.rows, writer.provenance) == len(original)
+        assert path.stat().st_mtime_ns == before.st_mtime_ns
+        with (
+            pq.ParquetFile(path) as parquet,
+            pytest.raises((OSError, pa.ArrowException)),
+        ):
+            parquet.read(columns=["content_id"])
+
+        assert str(path) in str(reconcile(config, state)[key])
+        with pytest.raises(StaleOutputsError, match="SHA-256 differs"):
+            state.completed_outputs()
+        assert state.status()[0]["status"] == (
+            "COMMITTING" if during_commit else "COMPLETED"
+        )
+        with pytest.raises(ValueError, match="No active output checkpoint"):
+            state.requeue_invalid(shard.shard_id)
+        assert path.read_bytes() == corrupted
+        sibling = manifest_path.read_bytes()
+        state.requeue_invalid(key)
+        assert state.status()[0]["status"] == "PENDING"
+        assert not path.exists() and not manifest_path.exists()
+        assert {p.read_bytes() for p in config.storage.output_dir.rglob("*.saved")} == {
+            corrupted,
+            sibling,
+        }
+
+
+def test_default_reuse_uses_witness_but_explicit_verify_hashes(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    with State(config) as state:
+        shard, _, writer = _prepare(config, state)
+        reconcile(config, state)
+        state.completed_outputs()
+
+    hashed = []
+    digest = recovery._hash
+
+    def track(path, key, before):
+        hashed.append(path)
+        return digest(path, key, before)
+
+    monkeypatch.setattr(recovery, "_hash", track)
+    with State(config) as state:
+        reconcile(config, state)
+        state.completed_outputs()
+        state.completed_provenance()
+        assert not hashed
+        assert not state.verify_outputs(artifact_key(shard))
+    assert set(hashed) == {artifact.final for artifact in writer.artifacts}
+
+
+def test_parser_package_byte_change_is_stale_but_operational_settings_are_not(
+    tmp_path, monkeypatch
+):
+    config = _config(tmp_path)
+    package = tmp_path / "parsers"
+    package.mkdir()
+    module = package / "python.py"
+    module.write_bytes(b"LIMIT = 1\n")
+    monkeypatch.setattr(provenance_module, "_PARSER_PACKAGE", package)
+    monkeypatch.setattr(
+        provenance_module,
+        "_parser_package_fingerprint",
+        provenance_module._parser_package_fingerprint.__wrapped__,
+    )
+    with State(config) as state:
+        shard, _, writer = _prepare(config, state)
+        reconcile(config, state)
+        config.processing.workers += 1
+        config.storage.row_group_rows += 1
+        assert state.completed_outputs()["python"] == [writer.artifacts[0].final]
+        module.write_bytes(b"LIMIT = 2\n")
+        assert artifact_key(shard) in reconcile(config, state)
+        with pytest.raises(StaleOutputsError, match="parser package fingerprint"):
+            state.completed_outputs()
+
+
+def test_legacy_outputs_without_digest_are_never_promoted_or_deleted(tmp_path):
+    config = _config(tmp_path)
+    with State(config) as state:
+        shard, _, writer = _prepare(config, state)
+        reconcile(config, state)
+    with sqlite3.connect(config.storage.state_db) as db:
+        db.execute("ALTER TABLE shards DROP COLUMN output_integrity")
+    with State(config) as state:
+        assert artifact_key(shard) in reconcile(config, state)
+        with pytest.raises(StaleOutputsError, match="no artifact SHA-256"):
+            state.completed_outputs()
+        assert state.status()[0]["status"] == "COMPLETED"
+    assert all(artifact.final.is_file() for artifact in writer.artifacts)
+
+
+def test_remote_registration_requires_a_version_and_rolls_back(tmp_path):
+    config = _config(tmp_path)
+    original = Shard("original", "original.parquet", "Python", 12, "v1")
+    invalid = Shard("invalid", "invalid.parquet", "Python", 12, " ")
+    with State(config) as state:
+        state.register([original], ["Python"])
+        with pytest.raises(ValueError, match="invalid.parquet has no source version"):
+            state.register([invalid], ["Python"])
+        assert state.list_shards() == [original]
 
 
 def test_compaction_obeys_byte_budget_and_preserves_metadata(tmp_path):

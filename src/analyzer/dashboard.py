@@ -1,5 +1,6 @@
 import argparse
 import csv
+import json
 from io import StringIO
 from pathlib import Path
 from typing import NamedTuple
@@ -8,7 +9,6 @@ import duckdb
 import streamlit as st
 
 from analyzer.analytics.generation import diagnostic_directory, report_directory
-from analyzer.analytics.queries import REPORT_NAMES
 
 
 class Ranking(NamedTuple):
@@ -25,8 +25,11 @@ RANKINGS = {
     "Сторонние: эвристическое сопоставление": Ranking(
         "top_third_party_heuristic", "package"
     ),
-    "Сторонние: совпадение с декларацией": Ranking(
+    "Сторонние: структурно найденная декларация": Ranking(
         "top_third_party_declared", "package"
+    ),
+    "Сторонние: декларация подтверждена путём": Ranking(
+        "top_third_party_confirmed", "package"
     ),
     "Подмодули": Ranking("top_submodules", "module_path", "is_relative"),
     "Импортируемые символы": Ranking(
@@ -42,12 +45,14 @@ RANKINGS = {
 STATUSES = {
     "ambiguous": "Неоднозначное сопоставление",
     "direct_manifest_unobserved": "Прямой манифест не наблюдался",
+    "direct_not_observed_structural": "Не найдена в структурно распознанном манифесте",
     "direct_not_observed": "Прямая декларация не найдена",
     "error": "Ошибка разбора",
     "import_ambiguous": "Импорт сопоставлен неоднозначно",
     "import_not_observed": "Импорт не найден",
     "mapping_unknown": "Соответствие пакета не известно",
-    "matched_direct": "Есть прямая декларация",
+    "matched_direct": "Совпадает с декларацией из структуры файла",
+    "matched_path_confirmed": "Декларация в подтверждённом по пути манифесте",
     "matched_import": "Импорт найден",
     "partial": "Частичный разбор",
     "python_partial_only": "Только частичный Python-разбор",
@@ -116,13 +121,20 @@ def count_tooltip(field: str = "repository_count", title: str = "Репозит�
     return {"field": field, "type": "quantitative", "title": title, "format": ",d"}
 
 
-def show_ranking(directory: Path) -> None:
+def show_ranking(directory: Path, extended: Path | None = None) -> None:
     st.header("Распространённость")
     first, second, third = st.columns([2, 2, 1])
-    kind = first.selectbox("Отчёт", tuple(RANKINGS))
+    choices = tuple(
+        label
+        for label, item in RANKINGS.items()
+        if item.report != "module_symbols" or extended is not None
+    )
+    kind = first.selectbox("Отчёт", choices)
     search = second.text_input("Поиск по имени", placeholder="Например, pandas").strip()
     limit = third.slider("Показать топ", 5, 100, 15, step=5)
     report, label, filter_column = RANKINGS[kind]
+    if report == "module_symbols" and extended is not None:
+        directory = extended
     filters = ["contains(lower(label), lower(?))"]
     args: list[object] = [search]
     filter_projection = f", {filter_column}" if filter_column else ""
@@ -152,10 +164,15 @@ def show_ranking(directory: Path) -> None:
         st.caption(
             "Знаменатель: репозитории, где пригоден хотя бы один результат разбора Python."
         )
-    if report in {"top_third_party_heuristic", "top_third_party_declared"}:
+    if report in {
+        "top_third_party_heuristic",
+        "top_third_party_declared",
+        "top_third_party_confirmed",
+    }:
         st.caption(
             "Соответствие имени импорта дистрибутиву не доказывает выполнение кода. "
             "Build-зависимости и записи lock-файлов не подтверждают прямое соответствие."
+            " В Python/TOML этой выборки пути отсутствуют: манифесты определяются по содержимому."
         )
     field = "share_pct" if show_share else "repository_count"
     args.append(limit)
@@ -291,10 +308,10 @@ def show_mismatches(directory: Path) -> None:
     records = rows(
         directory,
         "dependency_mismatch",
-        """SELECT root_module, package, status, dependency_type, evidence, repository_count
+        """SELECT root_module, package, status, dependency_type, manifest_identity, evidence, repository_count
            FROM report WHERE direction = ? AND (? = 'Все' OR status = ?)
              AND contains(lower(coalesce(root_module, '') || ' ' || coalesce(package, '')), lower(?))
-           ORDER BY repository_count DESC, status, root_module, package, dependency_type, evidence LIMIT 100""",
+           ORDER BY repository_count DESC, status, root_module, package, dependency_type, manifest_identity, evidence LIMIT 100""",
         direction,
         choice,
         choice,
@@ -487,8 +504,9 @@ def show_diagnostics(directory: Path) -> None:
     elif view == "Классификация":
         classifications = {
             "stdlib": "Стандартная библиотека",
-            "third_party_direct": "С подтверждением в декларации",
-            "third_party_lock_only": "Только свидетельство из lock-файла",
+            "third_party_direct": "С совпадением в декларации",
+            "third_party_structural": "Декларация из структуры файла",
+            "third_party_confirmed": "Манифест подтверждён путём",
             "third_party_heuristic": "Эвристика без декларации",
             "ambiguous": "Неоднозначное",
             "unknown": "Неизвестное",
@@ -501,7 +519,9 @@ def show_diagnostics(directory: Path) -> None:
         )
         if observations:
             for row in observations:
-                row["label"] = classifications[row["classification"]]
+                row["label"] = classifications.get(
+                    row["classification"], row["classification"]
+                )
             bar_chart(
                 observations,
                 "share_pct",
@@ -510,7 +530,8 @@ def show_diagnostics(directory: Path) -> None:
             )
             data_table(observations, "classification.csv")
         st.caption(
-            "Единица — уникальная связка репозиторий–корневой модуль–тип относительности, а не репозиторий. Эвристика не исключает локальный или vendored-код."
+            "Знаменатель: все связки репозиторий–корневой модуль–тип относительности, "
+            "включая неизвестные и неоднозначные. Это доля связок, не доля репозиториев."
         )
     else:
         checkpoints = rows(
@@ -572,6 +593,24 @@ def show_diagnostics(directory: Path) -> None:
         )
 
 
+def matching_extended(root: Path, core: Path) -> Path | None:
+    try:
+        extended = report_directory(root, mode="extended")
+        a, b = (
+            json.loads((directory / "metadata.json").read_text())
+            for directory in (core, extended)
+        )
+    except OSError, ValueError:
+        return None
+    scope = ("inputs", "sample_sha256", "aggregation_version")
+    if (
+        all(a[k] == b[k] for k in scope)
+        and a["settings"]["resolution_sha256"] == b["settings"]["resolution_sha256"]
+    ):
+        return extended
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Статистика Python Ecosystem Analyzer")
     parser.add_argument("--reports-dir", type=Path, default=Path("data/analytics"))
@@ -585,14 +624,7 @@ def main() -> None:
             f"Нет согласованного поколения отчётов в {root}: {error}. Запустите `analyzer aggregate`."
         )
         st.stop()
-    missing = [
-        name for name in REPORT_NAMES if not (directory / f"{name}.parquet").is_file()
-    ]
-    if missing:
-        st.error(
-            f"В {directory} не хватает отчётов: {', '.join(missing)}. Укажите `--reports-dir` или сначала запустите `analyzer aggregate`."
-        )
-        st.stop()
+    extended = matching_extended(root, directory)
     coverage = rows(
         directory,
         "coverage",
@@ -618,6 +650,11 @@ def main() -> None:
     )
     st.caption(
         f"{scope}. Шарды со статусом COMPLETED: {', '.join(shard_counts) or 'нет'}."
+    )
+    st.caption(
+        "Партиция Text не обрабатывается: покрытие requirements.txt неполное. "
+        "В источнике нет путей файлов и метаданных репозиториев: нельзя надёжно "
+        "распознать форки, vendored-код и абсолютные локальные импорты."
     )
     for column, (label, key) in zip(
         st.columns(4),
@@ -645,15 +682,32 @@ def main() -> None:
         ),
     )
     if section == "Пакеты и импорты":
-        show_ranking(directory)
+        show_ranking(directory, extended)
     elif section == "Совместное использование":
-        show_pairs(directory)
+        if extended is None:
+            st.info(
+                "Нет расширенных отчётов для этого набора шардов. Запустите `analyzer aggregate --mode extended`."
+            )
+        else:
+            show_pairs(extended)
     elif section == "Импорты и декларации":
-        show_mismatches(directory)
+        if extended is None:
+            st.info(
+                "Нет расширенных отчётов для этого набора шардов. Запустите `analyzer aggregate --mode extended`."
+            )
+        else:
+            show_mismatches(extended)
     elif section == "Покрытие":
         show_coverage(coverage)
     else:
-        show_diagnostics(diagnostic_directory(root, directory))
+        try:
+            diagnostic = diagnostic_directory(root, directory)
+        except (OSError, ValueError) as error:
+            st.info(
+                f"Диагностика недоступна: {error}. Запустите `analyzer audit` для этого поколения."
+            )
+        else:
+            show_diagnostics(diagnostic)
 
 
 if __name__ == "__main__":

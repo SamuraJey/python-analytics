@@ -87,3 +87,39 @@ def test_sensitivity_labels_describe_fixed_eligible_denominator(tmp_path):
     text = " ".join(caption.value for caption in test.caption)
     assert "репозитории с пригодным Python-разбором до применения порога" in text
     assert "исходной выборки" not in text
+
+
+def test_classification_denominator_includes_unknown_and_ambiguous(tmp_path):
+    app = pytest.importorskip("streamlit.testing.v1")
+    with duckdb.connect(config={"threads": "2"}) as db:
+        _parquet(
+            db,
+            tmp_path,
+            "dataset_coverage",
+            "SELECT 'Python' AS language, 1 AS completed_shards, 401 AS available_shards",
+        )
+        _parquet(
+            db,
+            tmp_path,
+            "classification",
+            "SELECT 'unknown' AS classification, 4 AS observations, 100.0 AS share_pct",
+        )
+        _parquet(
+            db,
+            tmp_path,
+            "quantiles",
+            "SELECT 'repos_per_file' AS metric, 4 AS observations",
+        )
+        _parquet(
+            db,
+            tmp_path,
+            "distributions",
+            "SELECT 'repos_per_file' AS metric, 1 AS lower, 1 AS upper, 4 AS observations",
+        )
+    test = app.AppTest.from_function(_sensitivity_view, args=(str(tmp_path),)).run()
+    test.radio[0].set_value("Классификация").run()
+    assert not test.exception
+    assert any(
+        "включая неизвестные и неоднозначные" in caption.value
+        for caption in test.caption
+    )

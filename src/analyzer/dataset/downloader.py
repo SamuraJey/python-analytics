@@ -19,7 +19,7 @@ from huggingface_hub.errors import HfHubHTTPError, OfflineModeIsEnabled
 from huggingface_hub.errors import HTTPError as HubHTTPError
 from huggingface_hub.utils import build_hf_headers
 
-from analyzer.dataset.discovery import _stat_version
+from analyzer.dataset.discovery import _has_source_version, _stat_version
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -129,9 +129,7 @@ def _copy_remote(bucket: str, shard: Shard, output: BinaryIO) -> None:
         response.raise_for_status()
         if response.status_code != httpx.codes.OK:
             raise DownloadError("Bucket did not return a complete shard response")
-        has_version_header = shard.source_version is None or _check_remote_version(
-            response, shard
-        )
+        has_version_header = _check_remote_version(response, shard)
         if not has_version_header:
             # CDN ETags are not necessarily Xet identifiers.
             _check_remote_metadata(bucket, shard)
@@ -217,6 +215,10 @@ def download(
     config: Config, shard: Shard, target: Path, on_retry: Callable[[], None]
 ) -> None:
     """Fill an exclusive scheduler reservation; publish only a verified shard."""
+    if config.dataset.local_dir is None and not _has_source_version(
+        shard.source_version
+    ):
+        raise DownloadError(f"Bucket shard {shard.remote_path} has no source version")
     retries = config.download.max_retries
     for attempt in range(retries + 1):
         try:

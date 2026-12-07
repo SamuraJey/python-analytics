@@ -16,7 +16,7 @@ GROUP_INPUTS = {
         SELECT r.*
         FROM (
             SELECT unnest(group_repo_ids(repo_ids)) AS repo_id,
-                   parse_status, manifest_type, dependencies
+                   parse_status, manifest_type, manifest_identity, dependencies
             FROM manifests_files
             WHERE manifest_type NOT IN ('unknown') AND parse_status IN ('success', 'partial')
         ) AS r
@@ -27,8 +27,10 @@ GROUP_INPUTS = {
 
 _DIRECT_MANIFESTS = "('pyproject.toml', 'setup.py', 'setup.cfg')"
 _DIRECT_TYPES = "('runtime', 'optional', 'development')"
-_DECLARATION_EVIDENCE = "('alias_direct', 'declared_name')"
+_MANIFEST_IDENTITIES = "('structural', 'path_confirmed')"
 
+# Highest observed evidence wins per repository/package: offline (0),
+# structural declaration (1), path-confirmed declaration (2).
 GROUP_TABLES = {
     "repo_observations": f"""
         WITH python_observations AS (
@@ -40,12 +42,15 @@ GROUP_TABLES = {
             GROUP BY repo_id
         ), manifest_observations AS (
             SELECT repo_id,
-                   bool_or(parse_status = 'success'
-                           AND manifest_type IN {_DIRECT_MANIFESTS}
-                           AND len(list_filter(
-                               dependencies, lambda d: d.is_direct IS TRUE
-                                   AND d.dependency_type IN {_DIRECT_TYPES}
-                           )) > 0) AS has_direct_manifest
+                   max(CASE WHEN parse_status = 'success'
+                            AND manifest_type IN {_DIRECT_MANIFESTS}
+                            AND manifest_identity IN {_MANIFEST_IDENTITIES}
+                            AND (len(dependencies) = 0 OR list_contains(
+                                list_transform(dependencies, lambda d: d.is_direct IS TRUE
+                                    AND d.dependency_type IN {_DIRECT_TYPES}), true
+                            ))
+                       THEN CASE WHEN manifest_identity = 'path_confirmed' THEN 2 ELSE 1 END
+                       ELSE 0 END) AS direct_manifest_level
             FROM repo_manifests
             GROUP BY repo_id
         )
@@ -54,7 +59,7 @@ GROUP_TABLES = {
                coalesce(has_partial, false) AS has_partial,
                coalesce(has_incomplete_python, false) AS has_incomplete_python,
                m.repo_id IS NOT NULL AS has_manifest,
-               coalesce(has_direct_manifest, false) AS has_direct_manifest
+               coalesce(direct_manifest_level, 0) AS direct_manifest_level
         FROM python_observations AS p
         FULL JOIN manifest_observations AS m USING (repo_id)
     """,
@@ -71,10 +76,15 @@ GROUP_TABLES = {
     "repo_dependencies": f"""
         SELECT repo_id, item.package AS package,
                item.dependency_type AS dependency_type, item.is_direct AS is_direct,
-               bool_or(manifest_type IN {_DIRECT_MANIFESTS}
-                       AND item.is_direct IS TRUE AND item.dependency_type IN {_DIRECT_TYPES})
-                   AS supports_declaration
-        FROM (SELECT repo_id, manifest_type, unnest(dependencies) AS item FROM repo_manifests)
+               max(CASE WHEN manifest_type IN {_DIRECT_MANIFESTS}
+                            AND manifest_identity IN {_MANIFEST_IDENTITIES}
+                            AND item.is_direct IS TRUE AND item.dependency_type IN {_DIRECT_TYPES}
+                        THEN CASE WHEN manifest_identity = 'path_confirmed' THEN 2 ELSE 1 END
+                        ELSE 0 END) AS declaration_level
+        FROM (
+            SELECT repo_id, manifest_type, manifest_identity, unnest(dependencies) AS item
+            FROM repo_manifests
+        )
         WHERE item.package IS NOT NULL
         GROUP BY repo_id, item.package, item.dependency_type, item.is_direct
     """,
@@ -84,15 +94,17 @@ GROUP_TABLES = {
             FROM repo_imports
             WHERE nullif(root_module, '') IS NOT NULL
         ), repo_evidence AS (
-            SELECT DISTINCT repo_id, package
+            SELECT repo_id, package, max(declaration_level) AS declaration_level
             FROM repo_dependencies
-            WHERE supports_declaration
+            WHERE declaration_level > 0
+            GROUP BY repo_id, package
         ), choices AS (
             SELECT r.repo_id, r.root_module, r.is_relative, s.inventory_version,
                    count(a.package) AS candidate_count,
                    min(a.package) AS offline_package,
                    count(a.package) FILTER (WHERE d.package IS NOT NULL) AS direct_count,
-                   min(d.package) AS direct_package
+                   min(d.package) AS direct_package,
+                   max(d.declaration_level) AS direct_level
             FROM roots AS r
             LEFT JOIN stdlib_names AS s
                 ON r.root_module = s.root_module AND NOT r.is_relative
@@ -126,11 +138,12 @@ GROUP_TABLES = {
                    WHEN package = offline_package THEN 'offline_alias'
                    WHEN package = direct_package THEN 'declared_name'
                    WHEN candidate_count > 1 THEN 'offline_alias_collision'
-               END AS evidence
+               END AS evidence,
+               CASE WHEN package = direct_package THEN direct_level ELSE 0 END AS declaration_level
         FROM selection
     """,
-    "repo_packages": f"""
-        SELECT repo_id, package, bool_or(evidence IN {_DECLARATION_EVIDENCE}) AS has_declaration
+    "repo_packages": """
+        SELECT repo_id, package, max(declaration_level) AS declaration_level
         FROM repo_resolution
         WHERE resolution = 'third_party'
         GROUP BY repo_id, package
@@ -139,16 +152,20 @@ GROUP_TABLES = {
 
 # Positive matches may come from partial sources. Absence requires adequate
 # observation; build and resolved dependencies are not declarations of use.
-_MISMATCHES = f"""
+_MISMATCHES = """
     SELECT r.repo_id, 'import' AS direction,
            CASE
                WHEN r.resolution IN ('unknown', 'ambiguous') THEN r.resolution
-               WHEN r.evidence IN {_DECLARATION_EVIDENCE} THEN 'matched_direct'
-               WHEN o.has_direct_manifest THEN 'direct_not_observed'
+               WHEN r.declaration_level = 2 THEN 'matched_path_confirmed'
+               WHEN r.declaration_level = 1 THEN 'matched_direct'
+               WHEN o.direct_manifest_level = 2 THEN 'direct_not_observed'
+               WHEN o.direct_manifest_level = 1 THEN 'direct_not_observed_structural'
                ELSE 'direct_manifest_unobserved'
            END AS status,
            r.root_module, r.package, NULL::VARCHAR AS dependency_type,
-           NULL::BOOLEAN AS is_direct, r.evidence
+           NULL::BOOLEAN AS is_direct, r.evidence,
+           CASE r.declaration_level WHEN 2 THEN 'path_confirmed' WHEN 1 THEN 'structural' END
+               AS manifest_identity
     FROM repo_resolution AS r
     JOIN repo_observations AS o USING (repo_id)
     WHERE r.resolution IN ('unknown', 'ambiguous', 'third_party')
@@ -167,7 +184,9 @@ _MISMATCHES = f"""
            CASE
                WHEN p.package IS NOT NULL THEN 'resolved_import'
                WHEN a.package IS NOT NULL OR mapped.package IS NOT NULL THEN 'offline_alias'
-           END AS evidence
+           END AS evidence,
+           CASE d.declaration_level WHEN 2 THEN 'path_confirmed' WHEN 1 THEN 'structural' END
+               AS manifest_identity
     FROM repo_dependencies AS d
     JOIN repo_observations AS o USING (repo_id)
     LEFT JOIN repo_packages AS p USING (repo_id, package)
@@ -178,7 +197,7 @@ _MISMATCHES = f"""
         WHERE r.resolution = 'ambiguous'
     ) AS a USING (repo_id, package)
     LEFT JOIN (SELECT DISTINCT package FROM package_aliases) AS mapped USING (package)
-    WHERE d.supports_declaration
+    WHERE d.declaration_level > 0
 """
 
 
@@ -196,7 +215,7 @@ class Report(NamedTuple):
         """
 
 
-REPORTS = {
+CORE_REPORTS = {
     "top_modules": Report(
         "root_module, is_relative",
         "SELECT repo_id, root_module, is_relative FROM repo_resolution",
@@ -214,16 +233,24 @@ REPORTS = {
     "top_third_party": Report("package", "SELECT repo_id, package FROM repo_packages"),
     "top_third_party_heuristic": Report(
         "package",
-        "SELECT repo_id, package FROM repo_packages WHERE NOT has_declaration",
+        "SELECT repo_id, package FROM repo_packages WHERE declaration_level = 0",
     ),
     "top_third_party_declared": Report(
-        "package", "SELECT repo_id, package FROM repo_packages WHERE has_declaration"
+        "package",
+        "SELECT repo_id, package FROM repo_packages WHERE declaration_level = 1",
+    ),
+    "top_third_party_confirmed": Report(
+        "package",
+        "SELECT repo_id, package FROM repo_packages WHERE declaration_level = 2",
     ),
     "top_declared": Report(
         "package, dependency_type, is_direct",
         "SELECT repo_id, package, dependency_type, is_direct FROM repo_dependencies",
         "manifest_eligible",
     ),
+}
+
+EXTENDED_REPORTS = {
     "module_symbols": Report(
         "module_path, imported_symbol, is_relative",
         """SELECT DISTINCT repo_id, module_path, imported_symbol, is_relative
@@ -236,13 +263,22 @@ REPORTS = {
                ON a.repo_id = b.repo_id AND a.package < b.package""",
     ),
     "dependency_mismatch": Report(
-        "direction, status, root_module, package, dependency_type, is_direct, evidence",
+        "direction, status, root_module, package, dependency_type, is_direct, "
+        "evidence, manifest_identity",
         _MISMATCHES,
         None,
     ),
 }
 
-REPORT_NAMES = (*REPORTS, "coverage")
+CORE_REPORT_NAMES = (*CORE_REPORTS, "coverage")
+EXTENDED_REPORT_NAMES = tuple(EXTENDED_REPORTS)
+REPORT_NAMES = (*CORE_REPORT_NAMES, *EXTENDED_REPORT_NAMES)
+
+# repo_packages is already unique on (repo_id, package).
+PAIR_CARDINALITY = """
+    SELECT coalesce(sum(k * (k - 1) // 2), 0)
+    FROM (SELECT count(*)::HUGEINT AS k FROM repo_packages GROUP BY repo_id)
+"""
 
 # Group-local repository metrics; file and shard counts instead cover all inputs.
 REPO_METRICS = {
@@ -252,6 +288,8 @@ REPO_METRICS = {
     "python_partial_only": "has_partial AND NOT has_success",
     "python_without_usable_parse": "has_python AND NOT (has_success OR has_partial)",
     "manifest_eligible": "has_manifest",
-    "direct_manifest_observed": "has_direct_manifest",
+    "direct_manifest_observed": "direct_manifest_level > 0",
+    "direct_manifest_path_confirmed": "direct_manifest_level = 2",
+    "direct_manifest_structural_only": "direct_manifest_level = 1",
     "python_and_manifest_eligible": "(has_success OR has_partial) AND has_manifest",
 }
