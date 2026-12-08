@@ -231,8 +231,6 @@ def _partition_inputs(
             )) AS dependencies
         """,
     }
-    # One writer streams each shard into compressed buckets; no corpus-wide sort.
-    connection.execute("SET threads = 1")
     connection.execute("SET preserve_insertion_order = false")
     connection.execute("SET partitioned_write_flush_threshold = 32768")
     for kind, projection in projections.items():
@@ -274,7 +272,6 @@ def _partition_inputs(
                 f"({staged_bytes / 1024**2:.1f} MiB staged)"
             )
     connection.execute("RESET preserve_insertion_order")
-    connection.execute(f"SET threads = {config.analytics.threads}")
     return partitions, staged_bytes
 
 
