@@ -1,5 +1,7 @@
+import shutil
 import sys
 from collections import defaultdict
+from collections.abc import Sequence
 from hashlib import file_digest, sha256
 from json import dumps
 from pathlib import Path
@@ -25,6 +27,7 @@ from analyzer.analytics.queries import (
     PAIR_CARDINALITY,
     REPO_METRICS,
 )
+from analyzer.config import analytics_temp_bytes
 from analyzer.resolution.packages import ALIASES
 from analyzer.resolution.stdlib import stdlib_inventory
 
@@ -111,22 +114,38 @@ def _write_reports(
                 FROM read_parquet({sql_string(sample_path.absolute())}, hive_partitioning = false)
                 WHERE repo_id IS NOT NULL
             """)
-        # A parallel sort of expanded nested lists can pin too many buffers to spill.
-        connection.execute("SET threads = 1")
-        _prepare_group_inputs(connection, groups, sampled=sample_path is not None)
-        connection.execute(f"SET threads = {config.analytics.threads}")
+        inputs = _repo_input_queries(connection, sampled=sample_path is not None)
+        partitions = []
+        if groups > 1:
+            temp_limit = analytics_temp_bytes(config.analytics.max_temp_directory_size)
+            partitions, staged_bytes = _partition_inputs(
+                connection, config, paths, inputs, temp_limit, extended=extended
+            )
         _progress(f"Aggregating {mode}: 0/{groups} repository groups")
         pair_count = 0
         for group in range(groups):
             group_started = monotonic()
-            pair_count += _aggregate_group(connection, group, extended=extended)
+            group_inputs = inputs
+            if partitions:
+                files = partitions[group]
+                group_inputs = {
+                    view: _partition_query(files.get(view, ()), query)
+                    for view, query in inputs.items()
+                }
+            pair_count += _aggregate_group(
+                connection, group, group_inputs, extended=extended
+            )
+            if partitions:
+                for paths_in_view in files.values():
+                    for path in paths_in_view:
+                        staged_bytes -= path.stat().st_blocks * 512
+                        path.unlink()
+                _set_spill_limit(connection, temp_limit - staged_bytes)
             _progress(
                 f"Aggregating {mode}: {group + 1}/{groups} repository groups "
                 f"({monotonic() - group_started:.1f}s for this group, "
                 f"{monotonic() - started:.1f}s elapsed)"
             )
-        for view in GROUP_INPUTS:
-            connection.execute(f"DROP TABLE staged_{view}")
         if extended:
             _progress("Aggregating extended: counting package pairs")
             _write_pair_totals(
@@ -161,25 +180,109 @@ def _progress(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def _prepare_group_inputs(
-    connection: duckdb.DuckDBPyConnection, groups: int, *, sampled: bool
-) -> None:
+def _repo_input_queries(
+    connection: duckdb.DuckDBPyConnection, *, sampled: bool
+) -> dict[str, str]:
     select_repo_group(connection, 0, 1)
     sample_join = (
         "SEMI JOIN selected_repos s ON s.repo_id = r.repo_id" if sampled else ""
     )
+    return {
+        view: query.format(sample_join=sample_join)
+        for view, query in GROUP_INPUTS.items()
+    }
+
+
+def _set_spill_limit(connection: duckdb.DuckDBPyConnection, remaining: int) -> None:
+    connection.execute(f"SET max_temp_directory_size = '{remaining}B'")
+
+
+def _partition_inputs(
+    connection: duckdb.DuckDBPyConnection,
+    config: Config,
+    paths: dict[str, list[Path]],
+    inputs: dict[str, str],
+    temp_limit: int,
+    *,
+    extended: bool,
+) -> tuple[list[dict[str, list[Path]]], int]:
+    groups = config.analytics.repo_groups
+    (temp_dir,) = connection.execute(
+        "SELECT current_setting('temp_directory')"
+    ).fetchone()
+    staging = Path(temp_dir) / "partitions"
+    partitions: list[dict[str, list[Path]]] = [{} for _ in range(groups)]
+    staged_bytes = 0
     bucket = repo_bucket_sql("repo_id", groups)
-    # Ordered temporary tables let DuckDB skip other groups via zone maps.
-    # The staging tables and the sort can spill under DuckDB's existing limits.
-    order = "ORDER BY repo_group" if groups > 1 else ""
-    for view, query in GROUP_INPUTS.items():
-        _progress(f"Preparing {view.removeprefix('repo_')} input (groups: {groups})")
-        connection.execute(f"""
-            CREATE TEMP TABLE staged_{view} AS
-            SELECT {bucket} AS repo_group, *
-            FROM ({query.format(sample_join=sample_join)})
-            {order}
-        """)
+    symbol = "item.imported_symbol" if extended else "NULL::VARCHAR"
+    projections = {
+        "python": f"""
+            repo_ids, parse_status,
+            list_transform(imports, lambda item: struct_pack(
+                root_module := item.root_module, module_path := item.module_path,
+                imported_symbol := {symbol}, is_relative := item.is_relative
+            )) AS imports
+        """,
+        "manifests": """
+            repo_ids, parse_status, manifest_type, manifest_identity,
+            list_transform(dependencies, lambda item: struct_pack(
+                package := item.package, dependency_type := item.dependency_type,
+                is_direct := item.is_direct
+            )) AS dependencies
+        """,
+    }
+    # One writer streams each shard into compressed buckets; no corpus-wide sort.
+    connection.execute("SET threads = 1")
+    connection.execute("SET preserve_insertion_order = false")
+    connection.execute("SET partitioned_write_flush_threshold = 32768")
+    for kind, projection in projections.items():
+        sources = paths[kind]
+        if not sources:
+            continue
+        view = f"repo_{kind}"
+        _progress(f"Preparing {kind} input (groups: {groups}, shards: {len(sources)})")
+        (staging / kind).mkdir(parents=True)
+        for index, source in enumerate(sources, 1):
+            batch = staging / kind / str(index)
+            connection.execute(f"""
+                COPY (
+                    WITH {kind}_files AS (
+                        SELECT {projection}
+                        FROM read_parquet({sql_string(source.absolute())}, hive_partitioning = false)
+                    )
+                    SELECT {bucket} AS repo_group, * FROM ({inputs[view]})
+                ) TO {sql_string(batch)}
+                (FORMAT parquet, COMPRESSION zstd, PARTITION_BY (repo_group), ROW_GROUP_SIZE 16384)
+            """)
+            for path in batch.glob("repo_group=*/*.parquet"):
+                group = int(path.parent.name.split("=", 1)[1])
+                partitions[group].setdefault(view, []).append(path)
+                staged_bytes += path.stat().st_blocks * 512
+            if staged_bytes > temp_limit:
+                raise ValueError(
+                    f"Compressed aggregation partitions exceed analytics.max_temp_directory_size "
+                    f"after {kind} shard {index}/{len(sources)} "
+                    f"({staged_bytes:,} > {temp_limit:,} bytes)"
+                )
+            if shutil.disk_usage(staging).free < config.storage.min_free_bytes:
+                raise ValueError(
+                    "Disk reserve reached while preparing aggregation partitions"
+                )
+            _set_spill_limit(connection, temp_limit - staged_bytes)
+            _progress(
+                f"Prepared {kind} shard {index}/{len(sources)} "
+                f"({staged_bytes / 1024**2:.1f} MiB staged)"
+            )
+    connection.execute("RESET preserve_insertion_order")
+    connection.execute(f"SET threads = {config.analytics.threads}")
+    return partitions, staged_bytes
+
+
+def _partition_query(paths: Sequence[Path], empty_query: str) -> str:
+    if not paths:
+        return f"SELECT * FROM ({empty_query}) LIMIT 0"
+    paths_sql = ", ".join(sql_string(path) for path in paths)
+    return f"SELECT * FROM read_parquet([{paths_sql}], hive_partitioning = false)"
 
 
 def _load_resolution_evidence(
@@ -204,15 +307,12 @@ def _load_resolution_evidence(
 def _aggregate_group(
     connection: duckdb.DuckDBPyConnection,
     group: int,
+    inputs: dict[str, str],
     *,
     extended: bool = False,
 ) -> int:
-    for view in GROUP_INPUTS:
-        connection.execute(f"""
-            CREATE TEMP VIEW {view} AS
-            SELECT * EXCLUDE (repo_group)
-            FROM staged_{view} WHERE repo_group = {group}
-        """)
+    for view, query in inputs.items():
+        connection.execute(f"CREATE TEMP VIEW {view} AS {query}")
     for table, query in GROUP_TABLES.items():
         connection.execute(f"CREATE TEMP TABLE {table} AS {query}")
 
@@ -241,7 +341,7 @@ def _aggregate_group(
 
     for table in reversed(GROUP_TABLES):
         connection.execute(f"DROP TABLE {table}")
-    for view in GROUP_INPUTS:
+    for view in inputs:
         connection.execute(f"DROP VIEW {view}")
     return pair_count
 

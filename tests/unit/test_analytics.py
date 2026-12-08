@@ -3,7 +3,7 @@ import duckdb
 from analyzer.analytics.aggregation import (
     _aggregate_group,
     _load_resolution_evidence,
-    _prepare_group_inputs,
+    _repo_input_queries,
 )
 
 
@@ -36,8 +36,7 @@ def test_shared_content_counts_unique_repos_without_spilling():
                    ] AS dependencies
             """)
         _load_resolution_evidence(db)
-        _prepare_group_inputs(db, 1, sampled=False)
-        _aggregate_group(db, 0)
+        _aggregate_group(db, 0, _repo_input_queries(db, sampled=False))
         assert db.sql("""
             SELECT root_module, repository_count FROM total_top_modules ORDER BY root_module
             """).fetchall() == [("numpy", 25_001), ("pandas", 25_001)]
@@ -79,9 +78,8 @@ def test_only_supported_direct_dependencies_prove_imported_packages():
             ) AS sources(repo_ids, parse_status, manifest_type, package, dependency_type, is_direct)
             """)
         _load_resolution_evidence(db)
-        _prepare_group_inputs(db, 2, sampled=False)
-        for group in range(2):
-            _aggregate_group(db, group)
+        inputs = _repo_input_queries(db, sampled=False)
+        _aggregate_group(db, 0, inputs)
 
         assert db.sql("""
             SELECT package, sum(repository_count)
@@ -96,8 +94,7 @@ def test_only_supported_direct_dependencies_prove_imported_packages():
             FROM total_top_third_party_declared GROUP BY package ORDER BY package
             """).fetchall() == [("numpy", 2), ("opencv-python", 1)]
         db.execute("DROP TABLE group_repo_counts")
-        for group in range(2):
-            _aggregate_group(db, group, extended=True)
+        _aggregate_group(db, 0, inputs, extended=True)
         assert db.sql("""
             SELECT status, sum(repository_count) FROM total_dependency_mismatch
             WHERE root_module = 'cv2' GROUP BY status ORDER BY status

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import signal
 import sys
@@ -21,7 +20,7 @@ from uuid import uuid4
 import duckdb
 import pyarrow.parquet as pq
 
-from analyzer.config import Config, load_config
+from analyzer.config import Config, analytics_temp_bytes, load_config
 from analyzer.dataset.discovery import discover
 from analyzer.failures import FailureKind, ShardFailure
 from analyzer.ingestion_resources import supervise_ingestion
@@ -95,20 +94,6 @@ def _root(config: Config) -> Path:
         if path.exists() and path.stat().st_dev != root.stat().st_dev:
             raise ValueError("All workflow paths must share the state filesystem")
     return root
-
-
-def _temp_bytes(limit: str) -> int:
-    match = re.fullmatch(
-        r"\s*(\d+(?:\.\d+)?)\s*([KMGT]i?B|B)\s*", limit, flags=re.IGNORECASE
-    )
-    if not match:
-        raise ValueError(
-            "Configure an explicit analytics.max_temp_directory_size, e.g. 10GB"
-        )
-    number, unit = match.groups()
-    power = {"K": 1, "M": 2, "G": 3, "T": 4}.get(unit.upper()[0], 0)
-    base = 1024 if "i" in unit.lower() else 1000
-    return int(float(number) * base**power)
 
 
 def disk_budget(
@@ -218,7 +203,7 @@ def _supervise(
         config.storage.max_output_bytes
         + config.download.max_cache_bytes
         + REPORT_DISK_SETS * config.analytics.max_report_bytes
-        + _temp_bytes(config.analytics.max_temp_directory_size)
+        + analytics_temp_bytes(config.analytics.max_temp_directory_size)
         + GIB
     )
     report = profile(

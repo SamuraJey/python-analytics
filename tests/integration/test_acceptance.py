@@ -344,6 +344,17 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
     reports = report_directory(analytics_dir)
     for name in CORE_REPORT_NAMES:
         assert read_rows(reports / f"{name}.parquet") == ungrouped[name], name
+    call(
+        "aggregate",
+        "--mode",
+        "extended",
+        overrides=("--set", "analytics.repo_groups=3"),
+    )
+    grouped_extended = report_directory(analytics_dir, mode="extended")
+    for name in EXTENDED_REPORT_NAMES:
+        assert read_rows(grouped_extended / f"{name}.parquet") == read_rows(
+            extended / f"{name}.parquet"
+        ), name
     for format in ("csv", "json", "parquet"):
         path = root / format
         call("export", "--format", format, "--output-dir", str(path))

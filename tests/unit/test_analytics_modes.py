@@ -4,7 +4,7 @@ import pytest
 from analyzer.analytics.aggregation import (
     _aggregate_group,
     _load_resolution_evidence,
-    _prepare_group_inputs,
+    _repo_input_queries,
     _write_reports,
 )
 from analyzer.analytics.export import write_outputs
@@ -39,8 +39,8 @@ def test_mismatch_observation_scope_and_exclusive_package_evidence():
             ) AS src(repo_id, parse_status, manifest_type, manifest_identity, dependency_type)
         """)
         _load_resolution_evidence(db)
-        _prepare_group_inputs(db, 1, sampled=False)
-        _aggregate_group(db, 0)
+        inputs = _repo_input_queries(db, sampled=False)
+        _aggregate_group(db, 0, inputs)
         assert [
             db.sql(
                 f"SELECT package, repository_count FROM total_top_third_party{suffix}"
@@ -61,7 +61,7 @@ def test_mismatch_observation_scope_and_exclusive_package_evidence():
                    direct_manifest_structural_only FROM group_repo_counts
         """).fetchall() == [(3, 1, 2)]
         db.execute("DROP TABLE group_repo_counts")
-        _aggregate_group(db, 0, extended=True)
+        _aggregate_group(db, 0, inputs, extended=True)
         assert db.sql("""
             SELECT status, manifest_identity, repository_count
             FROM total_dependency_mismatch WHERE direction = 'import' ORDER BY status
@@ -85,6 +85,7 @@ def test_mismatch_observation_scope_and_exclusive_package_evidence():
 def test_exact_pair_budget_is_cumulative_and_preserves_published_modes(tmp_path):
     root = tmp_path / "analytics"
     source = tmp_path / "python.parquet"
+    other_source = tmp_path / "other-python.parquet"
     with duckdb.connect(config={"threads": "1"}) as db:
         db.execute("""
             CREATE TEMP TABLE input AS
@@ -101,7 +102,14 @@ def test_exact_pair_budget_is_cumulative_and_preserves_published_modes(tmp_path)
             UNION ALL
             SELECT [id], 'partial', imports FROM repos CROSS JOIN modules
         """)
-        write_outputs(db, {source: "SELECT * FROM input"}, "parquet")
+        write_outputs(
+            db,
+            {
+                source: "SELECT * FROM input WHERE parse_status = 'success'",
+                other_source: "SELECT * FROM input WHERE parse_status = 'partial'",
+            },
+            "parquet",
+        )
 
     config = Config(
         analytics=Analytics(
@@ -111,7 +119,7 @@ def test_exact_pair_budget_is_cumulative_and_preserves_published_modes(tmp_path)
             max_cooccurrence_pairs=6,
         )
     )
-    paths = {"python": [source], "manifests": []}
+    paths = {"python": [source, other_source], "manifests": []}
 
     def publish(mode, config):
         return publish_generation(
@@ -147,5 +155,15 @@ def test_exact_pair_budget_is_cumulative_and_preserves_published_modes(tmp_path)
         ValueError, match=r"requires 6 .*analytics.max_cooccurrence_pairs \(5\)"
     ):
         publish("extended", limited)
+    no_stage_space = config.model_copy(
+        update={
+            "analytics": config.analytics.model_copy(
+                update={"max_cooccurrence_pairs": 7, "max_temp_directory_size": "1B"}
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="Compressed aggregation partitions exceed"):
+        publish("extended", no_stage_space)
+    assert not list(config.analytics.temp_directory.iterdir())
     assert report_directory(root, mode="extended") == extended
     assert report_directory(root, mode="core") == core

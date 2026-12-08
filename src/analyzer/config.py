@@ -1,3 +1,4 @@
+import re
 import tomllib
 from pathlib import Path
 from typing import Literal, Self
@@ -5,6 +6,20 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Language = Literal["Python", "TOML", "INI"]
+
+
+def analytics_temp_bytes(limit: str) -> int:
+    match = re.fullmatch(
+        r"\s*(\d+(?:\.\d+)?)\s*([KMGT]i?B|B)\s*", limit, flags=re.IGNORECASE
+    )
+    if not match:
+        raise ValueError(
+            "Configure an explicit analytics.max_temp_directory_size, e.g. 10GB"
+        )
+    number, unit = match.groups()
+    power = {"K": 1, "M": 2, "G": 3, "T": 4}.get(unit.upper()[0], 0)
+    base = 1024 if "i" in unit.lower() else 1000
+    return int(float(number) * base**power)
 
 
 class Settings(BaseModel):
