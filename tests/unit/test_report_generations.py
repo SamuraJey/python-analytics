@@ -5,9 +5,15 @@ from pathlib import Path
 import duckdb
 import pytest
 
+from analyzer.analytics import generation
 from analyzer.analytics.export import export, write_outputs
 from analyzer.analytics.generation import publish_generation, report_directory
-from analyzer.analytics.queries import CORE_REPORT_NAMES, EXTENDED_REPORT_NAMES
+from analyzer.analytics.queries import (
+    BASE_CORE_REPORT_NAMES,
+    CORE_REPORT_NAMES,
+    EXTENDED_REPORT_NAMES,
+    THRESHOLD_CORE_REPORT_NAMES,
+)
 from analyzer.config import Analytics, Config, Storage
 
 
@@ -92,6 +98,34 @@ def test_export_keeps_one_snapshot_when_current_changes(tmp_path, monkeypatch):
     assert report_directory(root) == second
     with pytest.raises(ValueError, match="immutable report generations"):
         export(config, format="parquet", output_dir=first, report="coverage")
+
+
+@pytest.mark.parametrize(
+    "legacy_reports", [BASE_CORE_REPORT_NAMES, THRESHOLD_CORE_REPORT_NAMES]
+)
+def test_prior_core_remains_readable_until_new_exact_file_reports_publish(
+    tmp_path, legacy_reports
+):
+    config = Config(storage=Storage(analytics_dir=tmp_path))
+    generations = tmp_path / "generations" / "core"
+    old, _ = generation._commit(
+        generations,
+        legacy_reports,
+        {"inputs": ["legacy"]},
+        lambda p: _build_reports(p, 1, legacy_reports),
+        2**20,
+    )
+    (tmp_path / "CURRENT").write_text(old.name + "\n")
+    assert report_directory(tmp_path, verify=True) == old
+    assert {path.stem for path in export(config, format="parquet")} == set(
+        legacy_reports
+    )
+    new = publish_generation(
+        tmp_path, {"inputs": ["legacy"]}, lambda p: _build_reports(p, 2)
+    )
+    assert report_directory(tmp_path, verify=True) == new
+    assert old.is_dir()
+    assert (new / "python_file_counts.parquet").is_file()
 
 
 @pytest.mark.parametrize("damage", ["missing", "same-size", "extra"])

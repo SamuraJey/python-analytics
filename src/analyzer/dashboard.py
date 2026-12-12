@@ -9,6 +9,11 @@ import duckdb
 import streamlit as st
 
 from analyzer.analytics.generation import diagnostic_directory, report_directory
+from analyzer.analytics.queries import (
+    CORE_REPORTS,
+    PYTHON_FILE_COVERAGE,
+    PYTHON_FILE_RANKINGS,
+)
 
 
 class Ranking(NamedTuple):
@@ -121,6 +126,35 @@ def count_tooltip(field: str = "repository_count", title: str = "Репозит�
     return {"field": field, "type": "quantitative", "title": title, "format": ",d"}
 
 
+def _clear_file_range() -> None:
+    st.session_state["min_python_files"] = None
+    st.session_state["max_python_files"] = None
+
+
+def _file_range(directory: Path, report: str) -> tuple[int | None, int | None]:
+    if report not in PYTHON_FILE_RANKINGS:
+        return None, None
+    if not (directory / f"{PYTHON_FILE_COVERAGE}.parquet").is_file():
+        st.caption(
+            "Для произвольного диапазона Python-файлов пересоберите отчёты Core."
+        )
+        return None, None
+    st.caption(
+        "Python-файлов в репозитории: границы включаются, пустое поле не ограничивает диапазон. "
+        "Считаются уникальные содержимые, включая файлы без импортов и с ошибками разбора."
+    )
+    start, end = st.columns(2)
+    lower = start.number_input(
+        "От", min_value=0, value=None, step=1, key="min_python_files"
+    )
+    upper = end.number_input(
+        "До", min_value=0, value=None, step=1, key="max_python_files"
+    )
+    if lower is not None or upper is not None:
+        st.button("Сбросить диапазон", on_click=_clear_file_range)
+    return lower, upper
+
+
 def show_ranking(directory: Path, extended: Path | None = None) -> None:
     st.header("Распространённость")
     first, second, third = st.columns([2, 2, 1])
@@ -135,6 +169,49 @@ def show_ranking(directory: Path, extended: Path | None = None) -> None:
     report, label, filter_column = RANKINGS[kind]
     if report == "module_symbols" and extended is not None:
         directory = extended
+        st.caption(
+            "Фильтр по числу Python-файлов применяется только к основным отчётам Core."
+        )
+    lower, upper = _file_range(directory, report)
+    if lower is not None and upper is not None and lower > upper:
+        st.error("Значение «От» должно быть не больше значения «До».")
+        return
+    bounds = []
+    bound_args = []
+    if lower is not None:
+        bounds.append("python_file_count >= ?")
+        bound_args.append(lower)
+    if upper is not None:
+        bounds.append("python_file_count <= ?")
+        bound_args.append(upper)
+    source = report
+    range_filter = ""
+    rank_query = "SELECT * FROM report"
+    rank_args: tuple = ()
+    if bounds:
+        condition = " AND ".join(bounds)
+        range_filter = f"WHERE {condition}"
+        spec = CORE_REPORTS[report]
+        (population,) = rows(
+            directory,
+            PYTHON_FILE_COVERAGE,
+            f"""SELECT coalesce(sum({spec.denominator}), 0) AS baseline,
+                       coalesce(sum({spec.denominator}) FILTER (WHERE {condition}), 0) AS eligible
+                FROM report""",
+            *bound_args,
+        )
+        eligible = population["eligible"]
+        st.caption(
+            f"В знаменателе после фильтра: {display_number(eligible)}; "
+            f"исключено: {display_number(population['baseline'] - eligible)}."
+        )
+        source = PYTHON_FILE_RANKINGS[report]
+        rank_query = f"""
+            SELECT {spec.dimensions}, sum(repository_count)::BIGINT AS repository_count,
+                   ?::BIGINT AS eligible_repository_count
+            FROM report {range_filter} GROUP BY {spec.dimensions}
+        """
+        rank_args = (eligible, *bound_args)
     filters = ["contains(lower(label), lower(?))"]
     args: list[object] = [search]
     filter_projection = f", {filter_column}" if filter_column else ""
@@ -148,7 +225,10 @@ def show_ranking(directory: Path, extended: Path | None = None) -> None:
         label = f"({label}) || CASE WHEN is_relative THEN ' · отн.' ELSE '' END"
     elif filter_column == "dependency_type":
         options = rows(
-            directory, report, "SELECT DISTINCT dependency_type FROM report ORDER BY 1"
+            directory,
+            source,
+            f"SELECT DISTINCT dependency_type FROM report {range_filter} ORDER BY 1",
+            *bound_args,
         )
         types = [row["dependency_type"] for row in options]
         chosen = st.selectbox("Тип зависимости", ("Все", *types))
@@ -178,15 +258,16 @@ def show_ranking(directory: Path, extended: Path | None = None) -> None:
     args.append(limit)
     records = rows(
         directory,
-        report,
+        source,
         f"""SELECT label, repository_count, eligible_repository_count, share_pct
             FROM (
                 SELECT {label} AS label, repository_count, eligible_repository_count,
                        100.0 * repository_count / nullif(eligible_repository_count, 0) AS share_pct
                        {filter_projection}
-                FROM report
+                FROM ({rank_query})
             ) WHERE {" AND ".join(filters)}
             ORDER BY {field} DESC NULLS LAST, label LIMIT ?""",
+        *rank_args,
         *args,
     )
     if not records:
@@ -206,7 +287,12 @@ def show_ranking(directory: Path, extended: Path | None = None) -> None:
             },
         ],
     )
-    data_table(records, f"{report}.csv")
+    suffix = (
+        f"-python-files-{lower if lower is not None else 'any'}-{upper if upper is not None else 'any'}"
+        if bounds
+        else ""
+    )
+    data_table(records, f"{report}{suffix}.csv")
 
 
 def show_pairs(directory: Path) -> None:

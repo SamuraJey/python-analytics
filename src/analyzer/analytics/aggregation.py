@@ -25,7 +25,11 @@ from analyzer.analytics.queries import (
     GROUP_INPUTS,
     GROUP_TABLES,
     PAIR_CARDINALITY,
+    PYTHON_FILE_COVERAGE,
+    PYTHON_FILE_RANKINGS,
     REPO_METRICS,
+    REPO_OBSERVATIONS_BY_PYTHON_FILES,
+    REPO_PYTHON_WITH_CONTENT,
 )
 from analyzer.config import analytics_temp_bytes
 from analyzer.resolution.packages import ALIASES
@@ -114,7 +118,9 @@ def _write_reports(
                 FROM read_parquet({sql_string(sample_path.absolute())}, hive_partitioning = false)
                 WHERE repo_id IS NOT NULL
             """)
-        inputs = _repo_input_queries(connection, sampled=sample_path is not None)
+        inputs = _repo_input_queries(
+            connection, sampled=sample_path is not None, count_python_files=not extended
+        )
         partitions = []
         if groups > 1:
             temp_limit = analytics_temp_bytes(config.analytics.max_temp_directory_size)
@@ -133,7 +139,11 @@ def _write_reports(
                     for view, query in inputs.items()
                 }
             pair_count += _aggregate_group(
-                connection, group, group_inputs, extended=extended
+                connection,
+                group,
+                group_inputs,
+                extended=extended,
+                count_python_files=not extended,
             )
             if partitions:
                 for paths_in_view in files.values():
@@ -168,7 +178,14 @@ def _write_reports(
                 GROUP BY {report.dimensions}
                 ORDER BY repository_count DESC, {report.dimensions}
             """
+            if not extended:
+                queries[output / f"{PYTHON_FILE_RANKINGS[name]}.parquet"] = (
+                    _python_file_ranking_query(name, report.dimensions)
+                )
         if not extended:
+            queries[output / f"{PYTHON_FILE_COVERAGE}.parquet"] = (
+                _python_file_coverage_query()
+            )
             queries[output / "coverage.parquet"] = _coverage_query(
                 connection, shard_counts, paths, sampled=sample_path is not None
             )
@@ -181,15 +198,20 @@ def _progress(message: str) -> None:
 
 
 def _repo_input_queries(
-    connection: duckdb.DuckDBPyConnection, *, sampled: bool
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    sampled: bool,
+    count_python_files: bool = False,
 ) -> dict[str, str]:
     select_repo_group(connection, 0, 1)
     sample_join = (
         "SEMI JOIN selected_repos s ON s.repo_id = r.repo_id" if sampled else ""
     )
+    inputs = GROUP_INPUTS
+    if count_python_files:
+        inputs = {**inputs, "repo_python": REPO_PYTHON_WITH_CONTENT}
     return {
-        view: query.format(sample_join=sample_join)
-        for view, query in GROUP_INPUTS.items()
+        view: query.format(sample_join=sample_join) for view, query in inputs.items()
     }
 
 
@@ -215,9 +237,10 @@ def _partition_inputs(
     staged_bytes = 0
     bucket = repo_bucket_sql("repo_id", groups)
     symbol = "item.imported_symbol" if extended else "NULL::VARCHAR"
+    content_id = "" if extended else "content_id, "
     projections = {
         "python": f"""
-            repo_ids, parse_status,
+            {content_id}repo_ids, parse_status,
             list_transform(imports, lambda item: struct_pack(
                 root_module := item.root_module, module_path := item.module_path,
                 imported_symbol := {symbol}, is_relative := item.is_relative
@@ -307,15 +330,24 @@ def _aggregate_group(
     inputs: dict[str, str],
     *,
     extended: bool = False,
+    count_python_files: bool = False,
 ) -> int:
     for view, query in inputs.items():
         connection.execute(f"CREATE TEMP VIEW {view} AS {query}")
     for table, query in GROUP_TABLES.items():
+        if count_python_files and table == "repo_observations":
+            query = REPO_OBSERVATIONS_BY_PYTHON_FILES
         connection.execute(f"CREATE TEMP TABLE {table} AS {query}")
 
     reports = EXTENDED_REPORTS if extended else CORE_REPORTS
     targets = {
-        f"total_{name}": report.local_counts
+        f"total_{name}": (
+            f"""SELECT {report.dimensions}, python_file_count, count(*) AS repository_count
+                FROM ({report.repo_rows}) AS items JOIN repo_observations USING (repo_id)
+                GROUP BY {report.dimensions}, python_file_count"""
+            if count_python_files
+            else report.local_counts
+        )
         for name, report in reports.items()
         if name != "package_cooccurrence"
     }
@@ -329,7 +361,11 @@ def _aggregate_group(
         f"count(*) FILTER (WHERE {condition}) AS {name}"
         for name, condition in REPO_METRICS.items()
     )
-    targets["group_repo_counts"] = f"SELECT {metrics} FROM repo_observations"
+    targets["group_repo_counts"] = (
+        f"SELECT python_file_count, {metrics} FROM repo_observations GROUP BY python_file_count"
+        if count_python_files
+        else f"SELECT {metrics} FROM repo_observations"
+    )
     for table, query in targets.items():
         start = (
             f"CREATE TEMP TABLE {table} AS" if group == 0 else f"INSERT INTO {table}"
@@ -341,6 +377,25 @@ def _aggregate_group(
     for view in inputs:
         connection.execute(f"DROP VIEW {view}")
     return pair_count
+
+
+def _python_file_coverage_query() -> str:
+    totals = ", ".join(f"sum({metric})::BIGINT AS {metric}" for metric in REPO_METRICS)
+    return f"""
+        SELECT python_file_count, {totals}
+        FROM group_repo_counts
+        GROUP BY python_file_count ORDER BY python_file_count
+    """
+
+
+def _python_file_ranking_query(name: str, dimensions: str) -> str:
+    return f"""
+        SELECT python_file_count, {dimensions},
+               sum(repository_count)::BIGINT AS repository_count
+        FROM total_{name}
+        GROUP BY python_file_count, {dimensions}
+        ORDER BY python_file_count, {dimensions}
+    """
 
 
 def _write_pair_totals(
@@ -426,7 +481,7 @@ def _coverage_query(
     repo_scope = "repository_sample" if sampled else "completed_outputs"
     sections += [
         f"""SELECT '{repo_scope}', 'repositories', NULL, '{metric}', 'repositories',
-                   sum({metric})::BIGINT FROM group_repo_counts"""
+                   coalesce(sum({metric}), 0)::BIGINT FROM group_repo_counts"""
         for metric in REPO_METRICS
     ]
     return (

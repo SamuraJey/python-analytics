@@ -1,17 +1,25 @@
 from typing import NamedTuple
 
+
+def _repo_python_input(content_id_column: str = "") -> str:
+    return f"""
+        SELECT r.*
+        FROM (
+            SELECT unnest(group_repo_ids(repo_ids)) AS repo_id, parse_status, imports{content_id_column}
+            FROM python_files
+        ) AS r
+        {{sample_join}}
+        WHERE r.repo_id IS NOT NULL
+    """
+
+
+REPO_PYTHON_WITH_CONTENT = _repo_python_input(", content_id")
+
+
 # Expand each list in its own projection. UNNEST calls in the same SELECT zip
 # rather than multiply, and correlated joins can hash and spill long arrays.
 GROUP_INPUTS = {
-    "repo_python": """
-        SELECT r.*
-        FROM (
-            SELECT unnest(group_repo_ids(repo_ids)) AS repo_id, parse_status, imports
-            FROM python_files
-        ) AS r
-        {sample_join}
-        WHERE r.repo_id IS NOT NULL
-    """,
+    "repo_python": _repo_python_input(),
     "repo_manifests": """
         SELECT r.*
         FROM (
@@ -29,15 +37,17 @@ _DIRECT_MANIFESTS = "('pyproject.toml', 'setup.py', 'setup.cfg')"
 _DIRECT_TYPES = "('runtime', 'optional', 'development')"
 _MANIFEST_IDENTITIES = "('structural', 'path_confirmed')"
 
-# Highest observed evidence wins per repository/package: offline (0),
-# structural declaration (1), path-confirmed declaration (2).
-GROUP_TABLES = {
-    "repo_observations": f"""
+
+def _repo_observations(
+    file_count_column: str = "", file_count_projection: str = ""
+) -> str:
+    return f"""
         WITH python_observations AS (
             SELECT repo_id,
                    bool_or(parse_status = 'success') AS has_success,
                    bool_or(parse_status = 'partial') AS has_partial,
                    bool_or(parse_status IS DISTINCT FROM 'success') AS has_incomplete_python
+                   {file_count_column}
             FROM repo_python
             GROUP BY repo_id
         ), manifest_observations AS (
@@ -60,9 +70,22 @@ GROUP_TABLES = {
                coalesce(has_incomplete_python, false) AS has_incomplete_python,
                m.repo_id IS NOT NULL AS has_manifest,
                coalesce(direct_manifest_level, 0) AS direct_manifest_level
+               {file_count_projection}
         FROM python_observations AS p
         FULL JOIN manifest_observations AS m USING (repo_id)
-    """,
+    """
+
+
+# Each repo has one exact count, so disjoint counts can be summed for any range.
+REPO_OBSERVATIONS_BY_PYTHON_FILES = _repo_observations(
+    ", count(DISTINCT content_id) AS python_file_count",
+    ", coalesce(p.python_file_count, 0) AS python_file_count",
+)
+
+# Highest observed evidence wins per repository/package: offline (0),
+# structural declaration (1), path-confirmed declaration (2).
+GROUP_TABLES = {
+    "repo_observations": _repo_observations(),
     "repo_imports": """
         SELECT DISTINCT repo_id, item.root_module AS root_module,
                item.module_path AS module_path, item.imported_symbol AS imported_symbol,
@@ -270,9 +293,23 @@ EXTENDED_REPORTS = {
     ),
 }
 
-CORE_REPORT_NAMES = (*CORE_REPORTS, "coverage")
+PYTHON_FILE_COVERAGE = "python_file_counts"
+PYTHON_FILE_RANKINGS = {name: f"{name}_by_python_file_count" for name in CORE_REPORTS}
+BASE_CORE_REPORT_NAMES = (*CORE_REPORTS, "coverage")
+THRESHOLD_CORE_REPORT_NAMES = (
+    *BASE_CORE_REPORT_NAMES,
+    "python_file_thresholds",
+    *(f"{name}_by_python_files" for name in CORE_REPORTS),
+)
+CORE_REPORT_NAMES = (
+    *BASE_CORE_REPORT_NAMES,
+    PYTHON_FILE_COVERAGE,
+    *PYTHON_FILE_RANKINGS.values(),
+)
 EXTENDED_REPORT_NAMES = tuple(EXTENDED_REPORTS)
-REPORT_NAMES = (*CORE_REPORT_NAMES, *EXTENDED_REPORT_NAMES)
+REPORT_NAMES = frozenset(
+    (*CORE_REPORT_NAMES, *THRESHOLD_CORE_REPORT_NAMES, *EXTENDED_REPORT_NAMES)
+)
 
 # repo_packages is already unique on (repo_id, package).
 PAIR_CARDINALITY = """

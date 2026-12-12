@@ -335,6 +335,19 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
     }
     assert coverage["completed_outputs", "python_observed"] == 6
     assert coverage["completed_outputs", "python_without_usable_parse"] == 1
+    cohorts = {
+        row["python_file_count"]: row
+        for row in read_rows(reports / "python_file_counts.parquet")
+    }
+    assert cohorts[1]["python_observed"] == 4 and cohorts[1]["python_eligible"] == 3
+    assert cohorts[2]["python_observed"] == cohorts[2]["python_eligible"] == 1
+    assert cohorts[3]["python_observed"] == cohorts[3]["python_eligible"] == 1
+    assert cohorts[3]["manifest_eligible"] == 1
+    assert [
+        (row["python_file_count"], row["repository_count"])
+        for row in read_rows(reports / "top_declared_by_python_file_count.parquet")
+        if row["package"] == "numpy"
+    ] == [(1, 1), (3, 1)]
 
     ungrouped = {
         name: read_rows(reports / f"{name}.parquet") for name in CORE_REPORT_NAMES
@@ -400,6 +413,11 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
         if row["scope"] == "repository_sample"
     }
     assert sampled["python_observed"] == 3
+    selected_cohorts = read_rows(reports / "python_file_counts.parquet")
+    depths = [3 if repo == 20 else 2 if repo == 30 else 1 for repo in expected]
+    assert {r["python_file_count"]: r["python_observed"] for r in selected_cohorts} == {
+        depth: depths.count(depth) for depth in set(depths)
+    }
     million = root / "million.parquet"
     call("sample", "--size", "1000000", "--output", str(million))
     assert {row["repo_id"] for row in read_rows(million)} == set(range(10, 61, 10))

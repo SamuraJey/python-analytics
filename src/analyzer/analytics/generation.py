@@ -11,7 +11,12 @@ from pathlib import Path
 from shutil import rmtree
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
-from analyzer.analytics.queries import CORE_REPORT_NAMES, EXTENDED_REPORT_NAMES
+from analyzer.analytics.queries import (
+    BASE_CORE_REPORT_NAMES,
+    CORE_REPORT_NAMES,
+    EXTENDED_REPORT_NAMES,
+    THRESHOLD_CORE_REPORT_NAMES,
+)
 from analyzer.storage.state import ensure_directory, sync_directory
 
 AGGREGATION_VERSION = "repository-reports-v3"
@@ -109,14 +114,25 @@ def _invalid_generation(directory: Path, reason: Exception) -> ValueError:
 
 
 def _validate(
-    directory: Path, reports: tuple[str, ...], *, verify: bool = False
+    directory: Path,
+    reports: tuple[str, ...],
+    *,
+    verify: bool = False,
+    allow_legacy_core: bool = False,
 ) -> tuple[dict, int]:
     try:
-        expected = _artifact_names(reports)
-        _check_names(directory, expected | {_CATALOG})
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise ValueError("Generation is not a directory")
         catalog = directory / _CATALOG
         total = _regular_file(catalog).st_size
         artifacts = json.loads(catalog.read_bytes())
+        if allow_legacy_core and isinstance(artifacts, dict):
+            for previous in (BASE_CORE_REPORT_NAMES, THRESHOLD_CORE_REPORT_NAMES):
+                if artifacts.keys() == _artifact_names(previous):
+                    reports = previous
+                    break
+        expected = _artifact_names(reports)
+        _check_names(directory, expected | {_CATALOG})
         if not isinstance(artifacts, dict) or artifacts.keys() != expected:
             raise ValueError("Catalog inventory mismatch")
         digest = _digest_file if verify else _verified_digest
@@ -181,7 +197,7 @@ def report_directory(
             f"{pointer} points to historical reports, not a production catalog; "
             f"run aggregate --mode {mode}."
         )
-    _validate(directory, reports, verify=verify)
+    _validate(directory, reports, verify=verify, allow_legacy_core=mode == "core")
     return directory
 
 

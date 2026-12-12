@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -8,6 +9,7 @@ from analyzer.analytics.queries import (
     CORE_REPORT_NAMES,
     EXTENDED_REPORT_NAMES,
     REPORT_NAMES,
+    THRESHOLD_CORE_REPORT_NAMES,
 )
 
 if TYPE_CHECKING:
@@ -65,7 +67,11 @@ def export(
         inventory = EXTENDED_REPORT_NAMES
     else:
         raise ValueError(f"Unknown analytics mode: {mode}")
-    if report is not None and report not in inventory:
+    if (
+        report is not None
+        and report not in inventory
+        and (mode != "core" or report not in THRESHOLD_CORE_REPORT_NAMES)
+    ):
         raise ValueError(f"Report {report} is not in the {mode} inventory")
     analytics_dir = config.storage.analytics_dir
     try:
@@ -74,6 +80,8 @@ def export(
         raise FileNotFoundError(
             f"{mode.capitalize()} reports are unavailable; run aggregate --mode {mode} first"
         ) from exc
+    if report is None and mode == "core":
+        inventory = json.loads((snapshot / "metadata.json").read_bytes())["reports"]
     if output_dir is None:
         directory = snapshot if format == "parquet" else analytics_dir
     else:

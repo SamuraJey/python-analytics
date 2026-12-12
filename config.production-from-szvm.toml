@@ -1,0 +1,31 @@
+[dataset]
+languages = ["Python", "TOML"]
+
+[download]
+workers = 2
+prefetch_shards = 2
+max_cache_bytes = 5368709120
+
+[processing]
+workers = 24
+max_inflight_batches = 48
+max_inflight_bytes = 268435456
+
+[storage]
+cache_dir = "data/production-from-szvm/cache"
+output_dir = "data/production-from-szvm/results"
+state_db = "data/production-from-szvm/state.sqlite"
+analytics_dir = "data/production-from-szvm/analytics"
+manifest_path = "data/production-from-szvm/dataset_manifest.json"
+min_free_bytes = 16106127360
+max_output_bytes = 42949672960
+
+[analytics]
+temp_directory = "data/production-from-szvm/tmp"
+max_temp_directory_size = "10GB"
+memory_limit = "14GB"
+threads = 6
+repo_groups = 64
+max_cooccurrence_pairs = 100000000
+max_report_bytes = 2147483648
+retain_generations = 2

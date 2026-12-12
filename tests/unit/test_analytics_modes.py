@@ -97,16 +97,24 @@ def test_exact_pair_budget_is_cumulative_and_preserves_published_modes(tmp_path)
                     imported_symbol := NULL::VARCHAR, is_relative := false)) AS imports
                 FROM (VALUES ('attr'), ('attrs'), ('numpy'), ('pandas')) AS roots(root)
             )
-            SELECT [id, id] AS repo_ids, 'success' AS parse_status, imports
+            SELECT 'shared' AS content_id, [id, id] AS repo_ids, 'success' AS parse_status, imports
             FROM repos CROSS JOIN modules
             UNION ALL
-            SELECT [id], 'partial', imports FROM repos CROSS JOIN modules
-        """)
+            SELECT 'shared', [id], 'partial', imports FROM repos CROSS JOIN modules
+            UNION ALL
+            SELECT 'extra-' || n, [(SELECT min(id) FROM repos)],
+                   CASE WHEN n = 4 THEN 'error' ELSE 'success' END, []
+            FROM range(1, 5) t(n)
+            UNION ALL
+            SELECT 'empty-' || n, [101], 'success', [] FROM range(1, 4) t(n)
+            UNION ALL
+            SELECT 'broken-' || n, [102], 'error', [] FROM range(1, 4) t(n)
+            """)
         write_outputs(
             db,
             {
                 source: "SELECT * FROM input WHERE parse_status = 'success'",
-                other_source: "SELECT * FROM input WHERE parse_status = 'partial'",
+                other_source: "SELECT * FROM input WHERE parse_status <> 'success'",
             },
             "parquet",
         )
@@ -136,12 +144,26 @@ def test_exact_pair_budget_is_cumulative_and_preserves_published_modes(tmp_path)
     assert {p.stem for p in core.glob("*.parquet")} == set(CORE_REPORT_NAMES)
     assert {p.stem for p in extended.glob("*.parquet")} == set(EXTENDED_REPORT_NAMES)
     with duckdb.connect(config={"threads": "1"}) as db:
+        assert db.execute(
+            """SELECT python_file_count, python_observed, python_eligible
+               FROM read_parquet(?) ORDER BY python_file_count""",
+            [str(core / "python_file_counts.parquet")],
+        ).fetchall() == [
+            (1, 1, 1),
+            (3, 2, 1),
+            (5, 1, 1),
+        ]
+        assert db.execute(
+            """SELECT python_file_count, repository_count
+               FROM read_parquet(?) WHERE root_module = 'numpy' ORDER BY python_file_count""",
+            [str(core / "top_modules_by_python_file_count.parquet")],
+        ).fetchall() == [(1, 1), (5, 1)]
         assert db.read_parquet(
             str(extended / "package_cooccurrence.parquet")
         ).fetchall() == [
-            ("attrs", "numpy", 2, 2),
-            ("attrs", "pandas", 2, 2),
-            ("numpy", "pandas", 2, 2),
+            ("attrs", "numpy", 2, 3),
+            ("attrs", "pandas", 2, 3),
+            ("numpy", "pandas", 2, 3),
         ]
 
     limited = config.model_copy(
