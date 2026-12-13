@@ -140,14 +140,16 @@ def _write_reports(
                     view: _partition_query(files.get(view, ()), query)
                     for view, query in inputs.items()
                 }
-            pair_count += _aggregate_group(
+            pair_count = _aggregate_group(
                 connection,
                 group,
                 group_inputs,
                 extended=extended,
                 count_python_files=not extended,
                 collect_sizes=not extended and sample_path is None,
-                core_scratch=None if extended else scratch,
+                scratch=scratch,
+                pair_count=pair_count,
+                pair_limit=config.analytics.max_cooccurrence_pairs,
             )
             if partitions:
                 scratch.release(
@@ -159,22 +161,18 @@ def _write_reports(
                 f"{monotonic() - started:.1f}s elapsed)"
             )
         if extended:
-            _progress("Aggregating extended: counting package pairs")
-            _write_pair_totals(
-                connection, groups, pair_count, config.analytics.max_cooccurrence_pairs
-            )
+            _progress(f"Aggregated {pair_count:,} repository-package pairs")
         _progress(
             f"Writing {len(EXTENDED_REPORT_NAMES if extended else CORE_REPORT_NAMES)} {mode} reports"
         )
         queries = {}
         for name, report in reports.items():
             table = f"total_{name}"
-            if not extended:
-                parts = sorted((scratch.root / table).glob("*.parquet"))
-                sources = ", ".join(sql_string(path) for path in parts)
-                connection.execute(
-                    f"CREATE TEMP VIEW {table} AS SELECT * FROM read_parquet([{sources}], hive_partitioning=false)"
-                )
+            parts = sorted((scratch.root / table).glob("*.parquet"))
+            sources = ", ".join(sql_string(path) for path in parts)
+            connection.execute(
+                f"CREATE TEMP VIEW {table} AS SELECT * FROM read_parquet([{sources}], hive_partitioning=false)"
+            )
             denominator = (
                 ""
                 if report.denominator is None
@@ -194,11 +192,11 @@ def _write_reports(
                 queries[output / f"{PYTHON_FILE_RANKINGS[name]}.parquet"] = (
                     _python_file_ranking_query(name, report.dimensions)
                 )
-                _progress(f"Writing {name} and {PYTHON_FILE_RANKINGS[name]}")
-                write_outputs(connection, queries, "parquet")
-                queries.clear()
-                connection.execute(f"DROP VIEW {table}")
-                scratch.release(parts)
+            _progress(f"Writing {name}")
+            write_outputs(connection, queries, "parquet")
+            queries.clear()
+            connection.execute(f"DROP VIEW {table}")
+            scratch.release(parts)
         if not extended:
             queries[output / f"{PYTHON_FILE_COVERAGE}.parquet"] = (
                 _python_file_coverage_query()
@@ -279,7 +277,7 @@ class _Scratch:
             f"SET max_temp_directory_size = '{self.limit - self.bytes}B'"
         )
 
-    def write_total(self, table: str, group: int, query: str) -> None:
+    def write_total(self, table: str, group: int, query: str, mode: str) -> None:
         directory = self.root / table
         if group == 0:
             directory.mkdir()
@@ -287,7 +285,7 @@ class _Scratch:
         self.connection.execute(
             f"COPY ({query}) TO {sql_string(path)} (FORMAT PARQUET, COMPRESSION ZSTD)"
         )
-        self.add((path,), f"Compressed Core group totals ({table}, group {group + 1})")
+        self.add((path,), f"Compressed {mode} group totals ({table}, group {group + 1})")
 
 
 def _partition_inputs(
@@ -302,13 +300,18 @@ def _partition_inputs(
     staging = scratch.root / "partitions"
     partitions: list[dict[str, list[Path]]] = [{} for _ in range(groups)]
     bucket = repo_bucket_sql("repo_id", groups)
+    module_path = (
+        "CASE WHEN item.imported_symbol IS NOT NULL THEN item.module_path END"
+        if extended
+        else "item.module_path"
+    )
     symbol = "item.imported_symbol" if extended else "NULL::VARCHAR"
     content_id = "" if extended else "content_id, "
     projections = {
         "python": f"""
             {content_id}repo_ids, parse_status,
             list_transform(imports, lambda item: struct_pack(
-                root_module := item.root_module, module_path := item.module_path,
+                root_module := item.root_module, module_path := {module_path},
                 imported_symbol := {symbol}, is_relative := item.is_relative
             )) AS imports
         """,
@@ -389,14 +392,20 @@ def _aggregate_group(
     extended: bool = False,
     count_python_files: bool = False,
     collect_sizes: bool = False,
-    core_scratch: _Scratch | None = None,
+    scratch: _Scratch | None = None,
+    pair_count: int = 0,
+    pair_limit: int | None = None,
 ) -> int:
     for view, query in inputs.items():
         connection.execute(f"CREATE TEMP VIEW {view} AS {query}")
+    # Root resolution and the path/symbol rankings each deduplicate their own
+    # keys. Avoid a third, wider hash table containing every import tuple.
+    objects = {}
     for table, query in GROUP_TABLES.items():
         if count_python_files and table == "repo_observations":
             query = REPO_OBSERVATIONS_BY_PYTHON_FILES
-        connection.execute(f"CREATE TEMP TABLE {table} AS {query}")
+        objects[table] = "VIEW" if table == "repo_imports" else "TABLE"
+        connection.execute(f"CREATE TEMP {objects[table]} {table} AS {query}")
 
     reports = EXTENDED_REPORTS if extended else CORE_REPORTS
     targets = {
@@ -408,14 +417,15 @@ def _aggregate_group(
             else report.local_counts
         )
         for name, report in reports.items()
-        if name != "package_cooccurrence"
     }
-    pair_count = 0
     if extended:
-        pair_count = connection.execute(PAIR_CARDINALITY).fetchone()[0]
-        targets["pair_packages"] = f"""
-            SELECT {group} AS repo_group, repo_id, package FROM repo_packages
-        """
+        pair_count += connection.execute(PAIR_CARDINALITY).fetchone()[0]
+        if pair_limit is not None and pair_count > pair_limit:
+            raise ValueError(
+                f"Exact package co-occurrence requires {pair_count:,} repository-package "
+                f"pairs through group {group + 1}, exceeding "
+                f"analytics.max_cooccurrence_pairs ({pair_limit:,})"
+            )
     metrics = ", ".join(
         f"count(*) FILTER (WHERE {condition}) AS {name}"
         for name, condition in REPO_METRICS.items()
@@ -431,19 +441,19 @@ def _aggregate_group(
             "SELECT repo_id, python_file_count FROM repo_observations WHERE has_python"
         )
     for table, query in targets.items():
-        if core_scratch is not None and table not in (
+        if scratch is not None and table not in (
             "group_repo_counts",
             "source_repo_sizes",
         ):
-            core_scratch.write_total(table, group, query)
+            scratch.write_total(table, group, query, "Extended" if extended else "Core")
             continue
         start = (
             f"CREATE TEMP TABLE {table} AS" if group == 0 else f"INSERT INTO {table}"
         )
         connection.execute(f"{start} {query}")
 
-    for table in reversed(GROUP_TABLES):
-        connection.execute(f"DROP TABLE {table}")
+    for table in reversed(objects):
+        connection.execute(f"DROP {objects[table]} {table}")
     for view in inputs:
         connection.execute(f"DROP VIEW {view}")
     return pair_count
@@ -466,36 +476,6 @@ def _python_file_ranking_query(name: str, dimensions: str) -> str:
         GROUP BY python_file_count, {dimensions}
         ORDER BY python_file_count, {dimensions}
     """
-
-
-def _write_pair_totals(
-    connection: duckdb.DuckDBPyConnection, groups: int, count: int, limit: int
-) -> None:
-    if count > limit:
-        raise ValueError(
-            f"Exact package co-occurrence requires {count:,} repository-package pairs, "
-            f"exceeding analytics.max_cooccurrence_pairs ({limit:,})"
-        )
-    # The global preflight is complete. Keep the quadratic operation group-local.
-    if count == 0:
-        connection.execute("""
-            CREATE TEMP TABLE total_package_cooccurrence (
-                package_a VARCHAR, package_b VARCHAR, repository_count BIGINT
-            )
-        """)
-        return
-    report = EXTENDED_REPORTS["package_cooccurrence"]
-    for group in range(groups):
-        connection.execute(f"""
-            CREATE OR REPLACE TEMP VIEW repo_packages AS
-            SELECT repo_id, package FROM pair_packages WHERE repo_group = {group}
-        """)
-        start = (
-            "CREATE TEMP TABLE total_package_cooccurrence AS"
-            if group == 0
-            else "INSERT INTO total_package_cooccurrence"
-        )
-        connection.execute(f"{start} {report.local_counts}")
 
 
 def _shard_counts(shard_status: list[dict]) -> list[tuple[str, str, int, int, int]]:

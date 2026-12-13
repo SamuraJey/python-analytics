@@ -87,7 +87,7 @@ REPO_OBSERVATIONS_BY_PYTHON_FILES = _repo_observations(
 GROUP_TABLES = {
     "repo_observations": _repo_observations(),
     "repo_imports": """
-        SELECT DISTINCT repo_id, item.root_module AS root_module,
+        SELECT repo_id, item.root_module AS root_module,
                item.module_path AS module_path, item.imported_symbol AS imported_symbol,
                item.is_relative AS is_relative
         FROM (

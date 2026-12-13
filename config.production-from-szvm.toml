@@ -22,10 +22,10 @@ max_output_bytes = 42949672960
 
 [analytics]
 temp_directory = "data/production-from-szvm/tmp"
-max_temp_directory_size = "80GB"
+max_temp_directory_size = "160GB"
 memory_limit = "24GB"
-threads = 12
+threads = 10
 repo_groups = 64
-max_cooccurrence_pairs = 100000000
-max_report_bytes = 2147483648
+max_cooccurrence_pairs = 300000000
+max_report_bytes = 21474836480
 retain_generations = 2
