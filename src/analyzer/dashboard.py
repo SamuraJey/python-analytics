@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from typing import NamedTuple
 
+import pyarrow.parquet as pq
 import streamlit as st
 
 from analyzer.analytics.generation import diagnostic_directory, report_directory
@@ -12,14 +13,15 @@ from analyzer.analytics.queries import (
     PYTHON_FILE_RANKINGS,
 )
 from analyzer.dashboard_compare import show_comparison
-from analyzer.dashboard_data import download, report_roots, rows
+from analyzer.dashboard_data import FileRange, download, report_roots, rows
 from analyzer.dashboard_sources import show_python, show_toml
 from analyzer.dashboard_visuals import (
     BRAND,
+    Metric,
     display_number,
-    import_mix,
     insight_cards,
     metric_cards,
+    overview_panels,
     package_comparison,
     ranking_chart,
     shard_progress,
@@ -240,15 +242,7 @@ def _clear_file_range() -> None:
     st.session_state["max_python_files"] = None
 
 
-def _file_range(directory: Path, report: str) -> tuple[int | None, int | None]:
-    if report not in PYTHON_FILE_RANKINGS:
-        return None, None
-    if not (directory / f"{PYTHON_FILE_COVERAGE}.parquet").is_file():
-        st.caption(
-            "Чтобы фильтровать по числу Python-файлов, обновите отчёты: "
-            "`analyzer aggregate --mode core`."
-        )
-        return None, None
+def _file_range() -> FileRange:
     st.markdown("**Python-файлов в репозитории**")
     st.caption(
         "Границы включаются. Оставьте поле пустым, чтобы не задавать границу. "
@@ -263,12 +257,45 @@ def _file_range(directory: Path, report: str) -> tuple[int | None, int | None]:
     )
     if lower is not None or upper is not None:
         st.button("Сбросить диапазон", on_click=_clear_file_range)
-    return lower, upper
+    return FileRange(lower, upper)
+
+
+def _home_range(directory: Path) -> FileRange:
+    lower = st.session_state.get("min_python_files")
+    upper = st.session_state.get("max_python_files")
+    if lower is not None and upper is not None:
+        label = f"{lower}–{upper}"
+    elif lower is not None:
+        label = f"от {lower}"
+    elif upper is not None:
+        label = f"до {upper}"
+    else:
+        label = "все"
+    with (
+        st.container(key="home_range", width="content"),
+        st.popover(f"Python-файлы: {label}", icon=":material/tune:"),
+    ):
+        if (
+            "python_file_counts"
+            not in pq.read_schema(directory / "source_files.parquet").names
+        ):
+            st.info("Для диапазона обновите Core: `analyzer aggregate --mode core`.")
+            return FileRange()
+        bounds = _file_range()
+        st.caption(
+            "Для общего файла достаточно одного подходящего репозитория. "
+            "Сам файл учитывается один раз. Репозиторий без Python-файлов имеет размер 0."
+        )
+        return bounds
 
 
 def _keep_ranking() -> None:
     # Save once when leaving the ranking; Streamlit discards hidden widget keys.
     state = st.session_state
+    if "min_python_files" in state:
+        state.saved_range = FileRange(state.min_python_files, state.max_python_files)
+    elif state.navigation in ("Главная", "Рейтинги") and "saved_range" in state:
+        state.min_python_files, state.max_python_files = state.pop("saved_range")
     if state.navigation == "Рейтинги":
         state.update(state.pop("saved_ranking", {}))
     elif "ranking_kind" in state:
@@ -279,8 +306,6 @@ def _keep_ranking() -> None:
             "scale",
             "import_mode",
             "dependency_type",
-            "min_python_files",
-            "max_python_files",
         )
         state.saved_ranking = {key: state[key] for key in keys if key in state}
 
@@ -367,25 +392,25 @@ def show_ranking(directory: Path, extended: Path | None = None) -> None:
             )
         if report == "module_symbols":
             st.caption("Для символов нет разбивки по числу Python-файлов.")
-        lower, upper = _file_range(directory, report)
+        file_range = FileRange()
+        if report in PYTHON_FILE_RANKINGS:
+            if (directory / f"{PYTHON_FILE_COVERAGE}.parquet").is_file():
+                file_range = _file_range()
+            else:
+                st.caption(
+                    "Для диапазона обновите Core: `analyzer aggregate --mode core`."
+                )
+    lower, upper = file_range
     if lower is not None and upper is not None and lower > upper:
         filters_panel.error("Значение «От» должно быть не больше значения «До».")
         st.info("Исправьте диапазон в фильтрах, чтобы увидеть рейтинг.")
         return
-    bounds = []
-    bound_args = []
-    if lower is not None:
-        bounds.append("python_file_count >= ?")
-        bound_args.append(lower)
-    if upper is not None:
-        bounds.append("python_file_count <= ?")
-        bound_args.append(upper)
+    condition, bound_args = file_range.predicate()
     source = report
     range_filter = ""
     rank_query = "SELECT * FROM report"
     rank_args: tuple = ()
-    if bounds:
-        condition = " AND ".join(bounds)
+    if condition:
         range_filter = f"WHERE {condition}"
         spec = CORE_REPORTS[report]
         (population,) = rows(
@@ -437,7 +462,7 @@ def show_ranking(directory: Path, extended: Path | None = None) -> None:
             summary.append(f"Тип: {chosen}")
             filters.append("dependency_type = ?")
             args.append(chosen)
-    if bounds:
+    if condition:
         summary.append(f"Файлов: {lower or 0}–{upper if upper is not None else '∞'}")
     with filters_panel:
         st.button(
@@ -462,7 +487,7 @@ def show_ranking(directory: Path, extended: Path | None = None) -> None:
         *args,
     )
     if not records:
-        if report == "top_third_party_confirmed" and not (search or bounds):
+        if report == "top_third_party_confirmed" and not (search or condition):
             st.info("В этом наборе нет деклараций с подтверждённым путём к файлу.")
         else:
             st.info("Ничего не найдено. Измените запрос или условия отбора.")
@@ -470,7 +495,7 @@ def show_ranking(directory: Path, extended: Path | None = None) -> None:
         return
     suffix = (
         f"-python-files-{lower if lower is not None else 'any'}-{upper if upper is not None else 'any'}"
-        if bounds
+        if condition
         else ""
     )
     with export_slot:
@@ -988,36 +1013,44 @@ SOURCE_VIEWS = {
 }
 
 
-def _home(directory: Path, coverage: list[dict]) -> None:
+def _source_selector(coverage: list[dict]) -> str:
     available = {
         row["subject"]
         for row in coverage
         if row["section"] == "shards"
         and row["status"] == "COMPLETED"
         and row["metric"] == "shards"
+        and row["subject"] in {"Python", "TOML"}
     }
-    with st.container(key="report"):
-        scope = st.radio(
-            "Источник анализа",
-            tuple(SOURCE_VIEWS),
-            horizontal=True,
-            key="analysis_scope",
-            index=1 if available == {"TOML"} else 0,
+    if not available:
+        st.info("В этой папке нет обработанных файлов Python или TOML.")
+        st.stop()
+    icons = {
+        "Только Python": "code",
+        "Только TOML": "description",
+        "Python + TOML": "compare_arrows",
+    }
+    if len(available) == 1:
+        source = next(iter(available))
+        scope = f"Только {source}"
+        st.markdown(
+            f":material/{icons[scope]}: В этой папке только {source}", width="content"
         )
-        required = (
-            {"Python", "TOML"} if scope == "Python + TOML" else {scope.split()[-1]}
-        )
-        if missing := required - available:
-            st.info(
-                f"В этой папке нет обработанных файлов: {', '.join(sorted(missing))}."
-            )
-            return
-        SOURCE_VIEWS[scope](directory)
+        return scope
+    return st.radio(
+        "Источник анализа",
+        tuple(SOURCE_VIEWS),
+        format_func=lambda name: f":material/{icons[name]}: {name}",
+        horizontal=True,
+        key="analysis_scope",
+        label_visibility="collapsed",
+    )
 
 
 def _switch_dataset() -> None:
     # A stored query or a module_symbols selection may be invalid in the next study.
     st.session_state.pop("saved_ranking", None)
+    st.session_state.pop("saved_range", None)
     st.session_state.pop("analysis_scope", None)
     _reset_ranking()
 
@@ -1048,7 +1081,8 @@ def _dataset_selector(initial: Path | None) -> Path:
     )
 
 
-def _navigation(initial: Path | None) -> tuple[Path, Path, list[dict], str]:
+def _navigation(initial: Path | None) -> tuple[Path, Path, list[dict], str, FileRange]:
+    file_range = FileRange()
     with st.container(key="masthead"):
         with st.container(
             key="brand_row", horizontal=True, vertical_alignment="center"
@@ -1091,16 +1125,20 @@ def _navigation(initial: Path | None) -> tuple[Path, Path, list[dict], str]:
             )
             st.caption("Каталог отчётов Parquet")
             st.code(str(directory), language=None, wrap_lines=True)
-        section = st.radio(
-            "Раздел",
-            tuple(SECTIONS),
-            format_func=SECTIONS.__getitem__,
-            key="navigation",
-            horizontal=True,
-            on_change=_keep_ranking,
-            label_visibility="collapsed",
-        )
-    return root, directory, coverage, section
+        with st.container(key="nav_row", horizontal=True, vertical_alignment="center"):
+            section = st.radio(
+                "Раздел",
+                tuple(SECTIONS),
+                format_func=SECTIONS.__getitem__,
+                key="navigation",
+                horizontal=True,
+                on_change=_keep_ranking,
+                label_visibility="collapsed",
+            )
+            if section == "Главная" and (directory / "source_files.parquet").is_file():
+                file_range = _home_range(directory)
+                section = _source_selector(coverage)
+    return root, directory, coverage, section, file_range
 
 
 def _package_ranks(directory: Path, limit: int) -> list[dict]:
@@ -1220,44 +1258,38 @@ def _show_insights(directory: Path) -> None:
 
 
 def _overview(directory: Path, extended: Path | None, coverage: list[dict]) -> None:
-    with st.container(key="overview"):
-        chart, details = st.columns([2.15, 1], gap="medium")
-        with chart.container(key="ranking"):
-            show_ranking(directory, extended)
-        with details.container(key="composition"):
-            st.subheader(
-                "Структура импортов",
-                anchor=False,
-                help=(
-                    "По всему набору, без фильтров рейтинга. Одна связка — репозиторий, "
-                    "корневой модуль и тип импорта. Стандартная библиотека входит "
-                    "в абсолютные импорты. Остальные абсолютные могут быть локальными."
-                ),
-            )
-            # A repository can import the same root both absolutely and relatively.
-            # Only absolute roots can be classified as standard library.
-            counts = {
-                row["is_relative"]: row["links"]
-                for row in rows(
-                    directory,
-                    "top_modules",
-                    "SELECT is_relative, sum(repository_count) AS links FROM report GROUP BY 1",
-                )
-            }
-            (stdlib,) = rows(
-                directory,
-                "top_stdlib",
-                "SELECT coalesce(sum(repository_count), 0) AS links FROM report",
-            )
-            standard = stdlib["links"]
-            import_mix(standard, counts.get(False, 0) - standard, counts.get(True, 0))
-        with details.container(key="shard_summary"):
-            st.subheader(
-                "Покрытие шардов",
-                anchor=False,
-                help="Обработанные шарды из числа зарегистрированных. Это не доля репозиториев.",
-            )
-            shard_progress(coverage)
+    # A repository can import the same root both absolutely and relatively.
+    # Only absolute roots can be classified as standard library.
+    counts = {
+        row["is_relative"]: row["links"]
+        for row in rows(
+            directory,
+            "top_modules",
+            "SELECT is_relative, sum(repository_count) AS links FROM report GROUP BY 1",
+        )
+    }
+    (stdlib,) = rows(
+        directory,
+        "top_stdlib",
+        "SELECT coalesce(sum(repository_count), 0) AS links FROM report",
+    )
+    standard = stdlib["links"]
+    with overview_panels(
+        coverage,
+        title="Структура импортов",
+        help_text=(
+            "По всему набору, без фильтров рейтинга. Одна связка — репозиторий, "
+            "корневой модуль и тип импорта. Стандартная библиотека входит "
+            "в абсолютные импорты. Остальные абсолютные могут быть локальными."
+        ),
+        groups={
+            "Стандартная библиотека": standard,
+            "Прочие абсолютные": counts.get(False, 0) - standard,
+            "Относительные": counts.get(True, 0),
+        },
+        unit="связок",
+    ):
+        show_ranking(directory, extended)
 
 
 def main() -> None:
@@ -1268,18 +1300,31 @@ def main() -> None:
         page_title="Экосистема Python", page_icon=":material/monitoring:", layout="wide"
     )
     st.html(Path(__file__).with_suffix(".css"))
-    root, directory, coverage, section = _navigation(
+    root, directory, coverage, section, file_range = _navigation(
         initial.resolve() if initial else None
     )
-    if section == "Главная" and (directory / "source_files.parquet").is_file():
-        _home(directory, coverage)
+    if section in SOURCE_VIEWS:
+        lower, upper = file_range
+        if lower is not None and upper is not None and lower > upper:
+            st.error(
+                "В фильтре Python-файлов значение «От» должно быть не больше значения «До»."
+            )
+            st.button(
+                "Сбросить диапазон", key="clear_home_range", on_click=_clear_file_range
+            )
+            return
+        SOURCE_VIEWS[section](directory, coverage, file_range)
         return
+    repositories = {
+        row["status"]: row["count"]
+        for row in coverage
+        if row["section"] == "repositories"
+    }
     metric_cards(
-        {
-            row["status"]: row["count"]
-            for row in coverage
-            if row["section"] == "repositories"
-        }
+        Metric("Python-репозитории", repositories.get("python_observed")),
+        Metric("С разбором Python", repositories.get("python_eligible")),
+        Metric("С манифестом", repositories.get("manifest_eligible")),
+        Metric("Разбор и манифест", repositories.get("python_and_manifest_eligible")),
     )
     if section in ("Главная", "Рейтинги"):
         _overview(directory, _matching_extended(root, directory), coverage)

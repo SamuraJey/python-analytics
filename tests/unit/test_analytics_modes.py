@@ -159,6 +159,13 @@ def test_exact_pair_budget_is_cumulative_and_preserves_published_modes(tmp_path)
                FROM read_parquet(?) WHERE root_module = 'numpy' ORDER BY python_file_count""",
             [str(core / "top_modules_by_python_file_count.parquet")],
         ).fetchall() == [(1, 1), (5, 1)]
+        # Each file imports both attr and attrs. Both names map to one package,
+        # regardless of how many repos the file belongs to.
+        assert db.execute(
+            """SELECT parser, sum(file_count) FROM read_parquet(?)
+               WHERE package = 'attrs' GROUP BY parser ORDER BY parser""",
+            [str(core / "python_imports.parquet")],
+        ).fetchall() == [("ast", 2), ("tree-sitter", 2)]
         assert db.read_parquet(
             str(extended / "package_cooccurrence.parquet")
         ).fetchall() == [

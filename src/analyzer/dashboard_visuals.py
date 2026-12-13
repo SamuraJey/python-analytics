@@ -1,11 +1,17 @@
 """Presentation only. Report strings in HTML must be escaped; counts stay numeric."""
 
 from base64 import b64encode
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import cache
 from html import escape
+from typing import NamedTuple
 
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 
 
+@cache
 def _illustration(size: int, art: str, color: str = "currentColor") -> str:
     # st.html sanitizes inline SVG. Only the static artwork below goes into images.
     svg = (
@@ -67,16 +73,49 @@ _INTERSECTION = """
   <path d="M40 21.56a22 22 0 0 1 0 36.88 22 22 0 0 1 0-36.88Z" fill="currentColor"/>
 </g>
 """
-_METRICS = (
-    ("python_observed", "Python-репозитории", _illustration(80, _LAYERS, "#487bfa")),
-    ("python_eligible", "С разбором Python", _illustration(80, _CODE, "#0eb49b")),
-    ("manifest_eligible", "С манифестом", _illustration(80, _MANIFEST, "#9061ed")),
-    (
-        "python_and_manifest_eligible",
-        "Разбор и манифест",
-        _illustration(80, _INTERSECTION, "#f69a2e"),
-    ),
-)
+_TREE = """
+<g transform="translate(0 2) skewY(-7)" stroke="currentColor" stroke-width="3">
+  <path d="M40 22v14H15v17m25-17h25v17M40 36v17" fill="none"/>
+  <rect x="29" y="5" width="22" height="18" rx="5" fill="currentColor"/>
+  <g fill="currentColor" fill-opacity=".24">
+    <rect x="6" y="53" width="18" height="17" rx="5"/>
+    <rect x="31" y="53" width="18" height="17" rx="5"/>
+    <rect x="56" y="53" width="18" height="17" rx="5"/>
+  </g>
+</g>
+"""
+_AVERAGE = """
+<g fill="currentColor">
+  <rect x="7" y="44" width="17" height="26" rx="4" opacity=".42"/>
+  <rect x="31" y="10" width="17" height="60" rx="4" opacity=".95"/>
+  <rect x="55" y="29" width="17" height="41" rx="4" opacity=".65"/>
+</g>
+<path d="M3 35h74" stroke="white" stroke-width="7"/>
+<path d="M3 35h74" stroke="currentColor" stroke-width="3" stroke-dasharray="6 6"/>
+"""
+_LOCK = """
+<g transform="translate(0 8) skewY(-10)">
+  <path d="M26 34V22a14 14 0 0 1 28 0v12" fill="none" stroke="currentColor" stroke-width="6"/>
+  <rect x="17" y="32" width="51" height="39" rx="8" fill="currentColor" opacity=".48"/>
+  <rect x="12" y="28" width="51" height="39" rx="8" fill="white"/>
+  <rect x="12" y="28" width="51" height="39" rx="8" fill="currentColor" fill-opacity=".2" stroke="currentColor" stroke-width="2"/>
+  <circle cx="38" cy="44" r="6" fill="currentColor"/>
+  <path d="M38 46v9" stroke="currentColor" stroke-width="5"/>
+</g>
+"""
+_REPOSITORY_ICONS = (_LAYERS, _CODE, _MANIFEST, _INTERSECTION)
+_SOURCE_ICONS = {
+    "Python": (_LAYERS, _CODE, _TREE, _AVERAGE),
+    "TOML": (_LAYERS, _MANIFEST, _LOCK, _LOCK),
+}
+_ICON_COLORS = ("#487bfa", "#0eb49b", "#9061ed", "#f69a2e")
+_CHART_COLORS = ("#416df5", "#16b9a6", "#ffb349", "#9167ed", "#ed7294")
+
+
+class Metric(NamedTuple):
+    label: str
+    value: int | str | None
+    detail: str = ""
 
 
 def display_number(value: int | None) -> str:
@@ -91,13 +130,49 @@ def _percent(value: float | None) -> str:
     return f"{value:.2f} %".replace(".", ",")
 
 
-def metric_cards(metrics: dict[str, int]) -> None:
-    cards = "".join(
-        f'<div class="kpi"><div><span>{label}</span>'
-        f"<strong>{display_number(metrics.get(key))}</strong></div>{icon}</div>"
-        for key, label, icon in _METRICS
-    )
-    st.html(f'<div class="metrics">{cards}</div>')
+def metric_cards(*metrics: Metric, source: str | None = None) -> None:
+    cards = []
+    icons = _SOURCE_ICONS[source] if source else _REPOSITORY_ICONS
+    for (label, value, detail), art, color in zip(
+        metrics, icons, _ICON_COLORS, strict=True
+    ):
+        icon = _illustration(80, art, color)
+        number = value if isinstance(value, str) else display_number(value)
+        note = f"<small>{escape(detail)}</small>" if detail else ""
+        cards.append(
+            f'<div class="kpi"><div><span>{escape(label)}</span>'
+            f"<strong>{escape(number)}</strong>{note}</div>{icon}</div>"
+        )
+    st.html(f'<div class="metrics">{"".join(cards)}</div>')
+
+
+def source_toolbar(
+    title: str,
+    prompt: str,
+    key: str,
+    sizes: tuple[int, ...] = (10, 15, 25, 50, 100),
+) -> tuple[str, int, DeltaGenerator]:
+    with st.container(
+        key="ranking_title", horizontal=True, vertical_alignment="center"
+    ):
+        st.subheader(title, anchor=False)
+        search = st.text_input(
+            prompt,
+            placeholder=prompt,
+            icon=":material/search:",
+            label_visibility="collapsed",
+            key=f"{key}_search",
+        ).strip()
+        limit = st.selectbox(
+            "Показать топ",
+            sizes,
+            format_func=lambda n: f"Топ-{n}",
+            label_visibility="collapsed",
+            width=108,
+            key=f"{key}_size",
+        )
+        export = st.container(width=76)
+    return search, limit, export
 
 
 def ranking_chart(
@@ -204,21 +279,42 @@ def package_comparison(records: list[dict], limit: int) -> None:
     )
 
 
-def import_mix(standard: int, other: int, relative: int) -> None:
-    groups = (
-        ("Стандартная библиотека", standard, "#416df5"),
-        ("Прочие абсолютные", other, "#16b9a6"),
-        ("Относительные", relative, "#ffb349"),
-    )
-    total = standard + other + relative
+@contextmanager
+def overview_panels(
+    coverage: list[dict],
+    *,
+    title: str,
+    help_text: str,
+    groups: dict[str, int],
+    unit: str = "записей",
+) -> Iterator[None]:
+    with st.container(key="overview"):
+        chart, details = st.columns([2.15, 1], gap="medium")
+        with chart.container(key="ranking"):
+            yield
+        with details.container(key="composition"):
+            st.subheader(title, anchor=False, help=help_text)
+            _composition(groups, unit)
+        with details.container(key="shard_summary"):
+            st.subheader(
+                "Покрытие шардов",
+                anchor=False,
+                help="Обработанные шарды из числа зарегистрированных. Это не доля репозиториев.",
+            )
+            shard_progress(coverage)
+
+
+def _composition(groups: dict[str, int], unit: str) -> None:
+    total = sum(groups.values())
     if not total:
-        st.info("В наборе нет импортов с именем корневого модуля.")
+        st.info("В наборе нет записей для диаграммы.")
         return
     offset = 0.0
     segments, legend = [], []
-    for label, count, color in groups:
+    for index, (label, count) in enumerate(groups.items()):
+        color = _CHART_COLORS[index]
         pct = 100 * count / total
-        title = f"{label}: {display_number(count)}"
+        title = f"{escape(label)}: {display_number(count)}"
         if count:
             end = offset + pct
             gap = min(0.42, pct / 4) if count < total else 0
@@ -228,11 +324,11 @@ def import_mix(standard: int, other: int, relative: int) -> None:
             offset = end
         legend.append(
             f'<div title="{title}"><i style="background:{color}"></i>'
-            f"<span>{label}</span><b>{escape(_percent(pct))}</b></div>"
+            f"<span>{escape(label)}</span><b>{escape(_percent(pct))}</b></div>"
         )
     st.html(
         f'<div class="mix"><div class="donut" style="background:conic-gradient({",".join(segments)})">'
-        f"<div><strong>{display_number(total)}</strong>связок</div>"
+        f"<div><strong>{display_number(total)}</strong>{escape(unit)}</div>"
         f'</div><div class="legend">{"".join(legend)}</div></div>'
     )
 

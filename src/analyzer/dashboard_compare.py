@@ -3,46 +3,44 @@ from pathlib import Path
 
 import streamlit as st
 
-from analyzer.dashboard_data import download, rows
-from analyzer.dashboard_visuals import _percent, display_number, package_comparison
+from analyzer.dashboard_data import ALL_REPOSITORIES, FileRange, download, rows
+from analyzer.dashboard_visuals import (
+    Metric,
+    _percent,
+    display_number,
+    metric_cards,
+    overview_panels,
+    package_comparison,
+    source_toolbar,
+)
 
 _MODES = {
     "ranks": "Места в рейтингах",
-    "imports": "Импорт без записи в TOML",
-    "declarations": "Запись в TOML без импорта",
+    "imports": "Без записи в TOML",
+    "declarations": "Без импорта",
 }
 
 
-def _summary(imports: int, declarations: int, matches: int) -> None:
-    def card(title: str, total: int, detail: str) -> str:
-        rate = _percent(100 * matches / total if total else None)
-        text = (
-            f"{display_number(matches)} из {display_number(total)} {detail}"
-            if total
-            else "Нет наблюдений для расчёта."
-        )
-        return f"<div><b>{title}</b><strong>{escape(rate)}</strong><span>{text}</span></div>"
+def _summary(repositories: int, imports: int, declarations: int, matches: int) -> None:
+    def rate(total: int, detail: str) -> str:
+        return f"{_percent(100 * matches / total)} {detail}" if total else "Нет пар"
 
-    both = card(
-        "Совпадения двух источников",
-        imports + declarations - matches,
-        "пар «репозиторий — пакет» из Python или TOML найдены в обоих источниках.",
+    metric_cards(
+        Metric("Репозитории", repositories, "С полным разбором"),
+        Metric("Пары с импортом", imports, rate(imports, "есть в TOML")),
+        Metric("Пары с зависимостью", declarations, rate(declarations, "есть в коде")),
+        Metric(
+            "Совпадения", matches, rate(imports + declarations - matches, "всех пар")
+        ),
     )
-    declared = card(
-        "Для импорта найдена зависимость",
-        imports,
-        f"пар с импортом. Без записи в TOML: {display_number(imports - matches)}.",
-    )
-    imported = card(
-        "Для зависимости найден импорт",
-        declarations,
-        f"пар с записью в TOML. Без импорта: {display_number(declarations - matches)}.",
-    )
-    st.html(f'<div class="insights">{both}{declared}{imported}</div>')
 
 
 def _package_ranks(
-    directory: Path, search: str, limit: int, by_gap: bool
+    directory: Path,
+    search: str,
+    limit: int,
+    by_gap: bool,
+    file_range: FileRange = ALL_REPOSITORIES,
 ) -> list[dict]:
     # Bound each list separately: many packages can tie at the cutoff.
     selection = (
@@ -73,10 +71,17 @@ def _package_ranks(
             ) {selection}""",
         search,
         *((limit,) if by_gap else (limit, limit)),
+        file_range=file_range,
     )
 
 
-def _mismatches(directory: Path, mode: str, search: str, limit: int) -> list[dict]:
+def _mismatches(
+    directory: Path,
+    mode: str,
+    search: str,
+    limit: int,
+    file_range: FileRange = ALL_REPOSITORIES,
+) -> list[dict]:
     source = "imports" if mode == "imports" else "declarations"
     return rows(
         directory,
@@ -92,6 +97,7 @@ def _mismatches(directory: Path, mode: str, search: str, limit: int) -> list[dic
             ORDER BY mismatch_rank, package LIMIT ?""",
         search,
         limit,
+        file_range=file_range,
     )
 
 
@@ -135,32 +141,54 @@ def _methodology() -> None:
         )
 
 
-def show_comparison(directory: Path) -> None:
-    st.header("Импорты Python и зависимости из TOML", anchor=False)
-    (cohort,) = rows(directory, "source_cohort", "SELECT repository_count FROM report")
+def show_comparison(
+    directory: Path, coverage: list[dict], file_range: FileRange
+) -> None:
+    (cohort,) = rows(
+        directory,
+        "source_cohort",
+        "SELECT sum(repository_count) AS repository_count FROM report",
+        file_range=file_range,
+    )
     if not cohort["repository_count"]:
         st.info("Нет репозиториев, которые удовлетворяют условиям сравнения.")
         _methodology()
         return
 
-    st.caption(
-        f"Репозиториев для сравнения: {display_number(cohort['repository_count'])}. "
-        "Совпадение — импорт и прямая зависимость в одном репозитории. "
-        "Повторы пакета в нём считаем один раз."
-    )
     (totals,) = rows(
         directory,
         "source_comparison",
         """SELECT sum(imports) AS imports, sum(declarations) AS declarations,
                   sum(matches) AS matches FROM report""",
+        file_range=file_range,
     )
     if not (totals["imports"] or totals["declarations"]):
         st.info("Нет распознанных сторонних импортов и прямых зависимостей в TOML.")
         _methodology()
         return
-    _summary(**totals)
-    _methodology()
+    _summary(cohort["repository_count"], **totals)
+    with overview_panels(
+        coverage,
+        title="Совпадения по пакетам",
+        help_text=(
+            "Считаем пары «репозиторий — пакет». Совпадение означает, что в одном "
+            "репозитории есть и импорт пакета, и прямая зависимость в pyproject.toml."
+        ),
+        groups={
+            "В обоих источниках": totals["matches"],
+            "Только в Python": totals["imports"] - totals["matches"],
+            "Только в TOML": totals["declarations"] - totals["matches"],
+        },
+        unit="пар",
+    ):
+        _comparison_ranking(directory, file_range)
+        _methodology()
 
+
+def _comparison_ranking(directory: Path, file_range: FileRange) -> None:
+    search, limit, export = source_toolbar(
+        "Сверка пакетов", "Поиск по пакету", "comparison", (10, 20, 50, 100)
+    )
     mode = st.radio(
         "Что сравнить",
         tuple(_MODES),
@@ -169,33 +197,14 @@ def show_comparison(directory: Path) -> None:
         horizontal=True,
         label_visibility="collapsed",
     )
-    with st.container(
-        key="comparison_filters", horizontal=True, vertical_alignment="center"
-    ):
-        search = st.text_input(
-            "Поиск по имени пакета",
-            placeholder="Поиск по пакету",
-            icon=":material/search:",
-            key="comparison_search",
-            label_visibility="collapsed",
-            width=230,
-        ).strip()
-        limit = st.selectbox(
-            "Размер списка",
-            (10, 20, 50, 100),
-            format_func=lambda n: f"Топ-{n}",
-            key="comparison_size",
-            label_visibility="collapsed",
-            width=115,
-        )
+    with st.container(key="source_base", horizontal=True, vertical_alignment="center"):
+        summary = st.empty()
         if mode == "ranks":
             by_gap = st.toggle("По разрыву мест", key="comparison_gap")
-            records = _package_ranks(directory, search, limit, by_gap)
+            records = _package_ranks(directory, search, limit, by_gap, file_range)
         else:
-            records = _mismatches(directory, mode, search, limit)
-        if records:
-            download(records, f"source_comparison-{mode}.csv")
-        st.caption(f"Показано пакетов: {display_number(len(records))}")
+            records = _mismatches(directory, mode, search, limit, file_range)
+        summary.caption(f"Показано пакетов: **{display_number(len(records))}**")
 
     if not records:
         if search:
@@ -205,6 +214,8 @@ def show_comparison(directory: Path) -> None:
         else:
             st.info("В этом направлении расхождений нет.")
         return
+    with export:
+        download(records, f"source_comparison-{mode}.csv")
     if mode == "ranks":
         selection = (
             "Пакеты с наибольшей разницей мест в двух рейтингах."

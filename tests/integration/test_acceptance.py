@@ -40,7 +40,10 @@ def corpus(tmp_path_factory):
             ),
             (
                 "overlap",
-                "import numpy\nimport os\nfrom . import models\nimport UnknownLocal",
+                (
+                    "import numpy\nimport os\nfrom os import path, getenv\nimport os.path\n"
+                    "from . import models\nimport UnknownLocal"
+                ),
                 [20, 30],
             ),
             ("empty", "pass", [40]),
@@ -53,7 +56,10 @@ def corpus(tmp_path_factory):
             ),
             (
                 "dynamic",
-                "from importlib import import_module as load\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    load('xml.etree')",
+                (
+                    "from importlib import import_module as load\nfrom typing import TYPE_CHECKING\n"
+                    "import xml.etree\nif TYPE_CHECKING:\n    load('xml.etree')"
+                ),
                 [30],
             ),
         ],
@@ -278,10 +284,11 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
     imports = read_rows(reports / "python_imports.parquet")
     assert any(
         row["module_path"] == "xml.etree"
+        and row["is_static"]
         and row["is_dynamic"]
         and row["is_type_checking"]
         and row["parser"] == "ast"
-        and row["resolution"] == "stdlib"
+        and row["file_count"] == 1
         for row in imports
     )
     assert any(
@@ -289,9 +296,21 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
         for row in imports
     )
     assert (
-        sum(row["observations"] for row in imports if row["root_module"] == "numpy")
-        == 2
+        sum(row["file_count"] for row in imports if row["root_module"] == "numpy") == 2
     )
+    assert sum(row["file_count"] for row in imports if row["root_module"] == "os") == 1
+    assert any(
+        row["module_path"] == "os.path" and row["file_count"] == 1 for row in imports
+    )
+    (xml,) = (row for row in imports if row["root_module"] == "xml")
+    assert xml["file_count"] == 1 and xml["resolution"] == "stdlib"
+    assert xml["is_static"] and xml["is_dynamic"] and xml["is_type_checking"]
+    assert any(row["module_path"] == "." and row["is_relative"] for row in imports)
+    assert {
+        row["imported_symbol"]
+        for row in read_rows(extended / "module_symbols.parquet")
+        if row["module_path"] == "os"
+    } == {"path", "getenv"}
     dependencies = read_rows(reports / "toml_dependencies.parquet")
     assert [
         (row["version"], row["observations"])
@@ -303,18 +322,38 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
         for row in dependencies
     )
     # Repo 20 has a setup.py and a lock, but no pyproject; it is not in the cohort.
-    assert read_rows(reports / "source_cohort.parquet") == [{"repository_count": 2}]
+    # The shared file belongs to repos with one and three files, not two.
+    # Repeated repo IDs and multiple imports must not inflate either count.
+    assert {
+        tuple(row["python_file_counts"]): row["file_count"]
+        for row in imports
+        if row["root_module"] == "numpy"
+    } == {(1, 3): 1, (2, 3): 1}
+    assert {
+        row["manifest_type"]: row["python_file_counts"]
+        for row in dependencies
+        if row["package"] == "pandas"
+    } == {"pyproject.toml": [1], "uv.lock": [3]}
+    assert read_rows(reports / "source_cohort.parquet") == [
+        {"python_file_count": 1, "repository_count": 1},
+        {"python_file_count": 2, "repository_count": 1},
+    ]
     comparison = {
-        row["package"]: (row["imports"], row["declarations"], row["matches"])
+        (row["package"], row["python_file_count"]): (
+            row["imports"],
+            row["declarations"],
+            row["matches"],
+        )
         for row in read_rows(reports / "source_comparison.parquet")
     }
     assert comparison == {
-        "numpy": (2, 1, 1),
-        "pandas": (1, 1, 1),
-        "opencv-python-headless": (1, 1, 1),
-        "scikit-learn": (1, 0, 0),
-        "requests": (0, 1, 0),
-        "polars": (0, 1, 0),
+        ("numpy", 1): (1, 1, 1),
+        ("numpy", 2): (1, 0, 0),
+        ("pandas", 1): (1, 1, 1),
+        ("opencv-python-headless", 1): (1, 1, 1),
+        ("scikit-learn", 1): (1, 0, 0),
+        ("requests", 2): (0, 1, 0),
+        ("polars", 2): (0, 1, 0),
     }
     assert {file.stem for file in extended.glob("*.parquet")} == set(
         EXTENDED_REPORT_NAMES
@@ -447,6 +486,8 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
         if row["scope"] == "repository_sample"
     }
     assert sampled["python_observed"] == 3
+    for name in ("source_files", "python_imports", "toml_dependencies"):
+        assert read_rows(reports / f"{name}.parquet") == ungrouped[name]
     selected_cohorts = read_rows(reports / "python_file_counts.parquet")
     depths = [3 if repo == 20 else 2 if repo == 30 else 1 for repo in expected]
     assert {r["python_file_count"]: r["python_observed"] for r in selected_cohorts} == {

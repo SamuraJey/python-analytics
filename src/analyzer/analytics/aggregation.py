@@ -66,7 +66,7 @@ def aggregate(
             **(
                 {"max_cooccurrence_pairs": config.analytics.max_cooccurrence_pairs}
                 if mode == "extended"
-                else {}
+                else {"source_ranges": "per-file-v1"}
             ),
             "repo_groups": config.analytics.repo_groups,
             "sensitivity_limits": config.analytics.sensitivity_limits,
@@ -146,6 +146,7 @@ def _write_reports(
                 group_inputs,
                 extended=extended,
                 count_python_files=not extended,
+                collect_sizes=not extended and sample_path is None,
                 core_scratch=None if extended else scratch,
             )
             if partitions:
@@ -213,7 +214,13 @@ def _write_reports(
             connection.execute("DROP VIEW manifests_files")
             parquet_source(connection, "manifests", toml)
             _progress("Writing Python, TOML and paired repository statistics")
-            write_sources(connection, output, sampled=sample_path is not None)
+            write_sources(
+                connection,
+                output,
+                paths["python"],
+                toml,
+                sampled=sample_path is not None,
+            )
 
 
 def _progress(message: str) -> None:
@@ -381,6 +388,7 @@ def _aggregate_group(
     *,
     extended: bool = False,
     count_python_files: bool = False,
+    collect_sizes: bool = False,
     core_scratch: _Scratch | None = None,
 ) -> int:
     for view, query in inputs.items():
@@ -417,8 +425,16 @@ def _aggregate_group(
         if count_python_files
         else f"SELECT {metrics} FROM repo_observations"
     )
+    if collect_sizes:
+        # Reuse the exact counts before dropping this partition's observations.
+        targets["source_repo_sizes"] = (
+            "SELECT repo_id, python_file_count FROM repo_observations WHERE has_python"
+        )
     for table, query in targets.items():
-        if core_scratch is not None and table != "group_repo_counts":
+        if core_scratch is not None and table not in (
+            "group_repo_counts",
+            "source_repo_sizes",
+        ):
             core_scratch.write_total(table, group, query)
             continue
         start = (

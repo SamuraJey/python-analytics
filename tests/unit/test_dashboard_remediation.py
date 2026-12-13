@@ -72,6 +72,51 @@ def test_comparison_search_keeps_global_ties_and_counts_only_missing_repositorie
     assert (declarations["unmatched"], declarations["share_pct"]) == (1, 50)
 
 
+def test_source_ranges_match_any_owner_once_and_recompute_ranks(tmp_path):
+    pytest.importorskip("streamlit")
+    from analyzer.dashboard_compare import _mismatches, _package_ranks
+    from analyzer.dashboard_data import FileRange, rows
+
+    with duckdb.connect() as db:
+        for name in ("source_files", "python_imports", "toml_dependencies"):
+            _parquet(
+                db,
+                tmp_path,
+                name,
+                """SELECT * FROM (VALUES ([1, 3], 10), ([2], 4), ([0], 2), ([], 1))
+                   t(python_file_counts, observations)""",
+            )
+        _parquet(
+            db,
+            tmp_path,
+            "source_comparison",
+            """SELECT * FROM (VALUES ('a', 1, 5, 2, 1), ('a', 2, 1, 1, 1), ('b', 2, 4, 2, 1))
+               t(package, python_file_count, imports, declarations, matches)""",
+        )
+    for name in ("source_files", "python_imports", "toml_dependencies"):
+        for lower, upper, expected in (
+            (None, None, 17),
+            (0, 0, 2),
+            (None, 1, 12),
+            (1, 3, 14),
+            (2, 2, 4),
+            (3, None, 10),
+            (4, None, None),
+        ):
+            assert rows(
+                tmp_path,
+                name,
+                "SELECT sum(observations) AS total FROM report",
+                file_range=FileRange(lower, upper),
+            ) == [{"total": expected}]
+
+    (a,) = _package_ranks(tmp_path, "a", 10, False, FileRange(1, 2))
+    assert (a["import_rank"], a["imports"], a["matches"]) == (1, 6, 2)
+    (a,) = _package_ranks(tmp_path, "a", 10, False, FileRange(2, 2))
+    assert (a["import_rank"], a["imports"], a["matches"]) == (2, 1, 1)
+    assert not _mismatches(tmp_path, "imports", "a", 10, FileRange(2, 2))
+
+
 def test_default_is_raw_import_names(tmp_path):
     app = pytest.importorskip("streamlit.testing.v1")
     with duckdb.connect(config={"threads": "2"}) as db:
