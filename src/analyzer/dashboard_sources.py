@@ -62,6 +62,7 @@ _IMPORTS = {
         "is_relative",
     ),
 }
+_ALL_FILES = "Все типы файлов"
 _MANIFESTS = ("pyproject.toml", "poetry.lock", "uv.lock")
 _DEPENDENCY_TYPES = {
     "all": "Все типы",
@@ -70,6 +71,8 @@ _DEPENDENCY_TYPES = {
     "development": "Разработка (development)",
     "optional": "Дополнительные (optional)",
 }
+_LOCK_TYPES = {"resolved": "Зафиксированные (resolved)"}
+_ALL_TYPES = _DEPENDENCY_TYPES | _LOCK_TYPES
 
 
 def _overview(directory: Path, source: str, report: str, column: str) -> None:
@@ -229,34 +232,43 @@ def show_toml(directory: Path) -> None:
     )
     _overview(directory, "TOML", "toml_dependencies", "manifest_type")
     with st.container(horizontal=True):
-        manifest = st.selectbox("Тип файла", _MANIFESTS)
-        locked = manifest != "pyproject.toml"
-        if locked:
-            kind = st.selectbox(
-                "Тип зависимости",
-                ("resolved",),
-                format_func=lambda _: "Зафиксированные (resolved)",
-                disabled=True,
-            )
+        manifest = st.selectbox("Тип файла", (_ALL_FILES, *_MANIFESTS))
+        if manifest == _ALL_FILES:
+            types = _ALL_TYPES
+        elif manifest == "pyproject.toml":
+            types = _DEPENDENCY_TYPES
         else:
-            kind = st.selectbox(
-                "Тип зависимости",
-                tuple(_DEPENDENCY_TYPES),
-                format_func=_DEPENDENCY_TYPES.__getitem__,
-            )
+            types = _LOCK_TYPES
+        kind = st.selectbox(
+            "Тип зависимости",
+            tuple(types),
+            format_func=types.__getitem__,
+            disabled=len(types) == 1,
+        )
         view = st.selectbox("Рейтинг", ("Пакеты", "Пакеты и версии"))
-    where = "manifest_type = ?"
-    parameters = (manifest,)
+    where = "true"
+    parameters = ()
+    if manifest != _ALL_FILES:
+        where = "manifest_type = ?"
+        parameters = (manifest,)
     if kind != "all":
         where += " AND dependency_type = ?"
         parameters += (kind,)
     versions = view == "Пакеты и версии"
-    explanation = (
-        "В lock-файле могут быть как прямые, так и транзитивные зависимости."
-        if locked
-        else "В pyproject.toml указаны прямые зависимости. Ограничение версии "
-        "не показывает, какую версию установили."
-    )
+    if manifest == _ALL_FILES and kind == "all":
+        explanation = (
+            "Суммируем записи из `pyproject.toml`, `poetry.lock` и `uv.lock`. "
+            "Если пакет есть и в проекте, и в lock-файле, учитываем обе записи."
+        )
+    elif kind == "resolved":
+        explanation = (
+            "В lock-файлах могут быть как прямые, так и транзитивные зависимости."
+        )
+    else:
+        explanation = (
+            "В `pyproject.toml` указаны прямые зависимости. Ограничение версии "
+            "не показывает, какую версию установили."
+        )
     if versions:
         explanation += (
             " «Нет данных» — версия не указана или анализатор её не сохранил."
