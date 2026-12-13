@@ -1,0 +1,14 @@
+[client]
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#315fe8"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f3f6fb"
+textColor = "#17233c"
+borderColor = "#dce3ef"
+showWidgetBorder = true
+baseRadius = "0.625rem"
+buttonRadius = "0.625rem"
+chartCategoricalColors = ["#416df5", "#13b5a1", "#ffae47", "#9869ec", "#ed6881", "#148fc4", "#76b545", "#da70cd", "#73839e", "#99633d"]

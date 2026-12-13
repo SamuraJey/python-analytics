@@ -34,9 +34,10 @@ def sql_string(value: str | Path) -> str:
 
 _EMPTY_PYTHON = """
     SELECT NULL::VARCHAR AS content_id, NULL::BIGINT[] AS repo_ids,
-           NULL::VARCHAR AS parse_status,
+           NULL::VARCHAR AS parse_status, NULL::VARCHAR AS parser,
            NULL::STRUCT(root_module VARCHAR, module_path VARCHAR,
-                        imported_symbol VARCHAR, is_relative BOOLEAN)[] AS imports
+                        imported_symbol VARCHAR, is_relative BOOLEAN,
+                        is_dynamic BOOLEAN, is_type_checking BOOLEAN)[] AS imports
     WHERE FALSE
 """
 _EMPTY_MANIFESTS = """
@@ -44,7 +45,7 @@ _EMPTY_MANIFESTS = """
            NULL::VARCHAR AS manifest_type, NULL::VARCHAR AS parse_status,
            NULL::VARCHAR AS manifest_identity,
            NULL::STRUCT(package VARCHAR, dependency_type VARCHAR,
-                        is_direct BOOLEAN)[] AS dependencies
+                        version VARCHAR, is_direct BOOLEAN)[] AS dependencies
     WHERE FALSE
 """
 

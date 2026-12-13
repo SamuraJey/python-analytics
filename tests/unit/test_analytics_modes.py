@@ -94,7 +94,8 @@ def test_exact_pair_budget_is_cumulative_and_preserves_published_modes(tmp_path)
                 GROUP BY md5_number_lower(id::VARCHAR) % 2
             ), modules AS (
                 SELECT list(struct_pack(root_module := root, module_path := root,
-                    imported_symbol := NULL::VARCHAR, is_relative := false)) AS imports
+                    imported_symbol := NULL::VARCHAR, is_relative := false,
+                    is_dynamic := false, is_type_checking := false)) AS imports
                 FROM (VALUES ('attr'), ('attrs'), ('numpy'), ('pandas')) AS roots(root)
             )
             SELECT 'shared' AS content_id, [id, id] AS repo_ids, 'success' AS parse_status, imports
@@ -113,8 +114,8 @@ def test_exact_pair_budget_is_cumulative_and_preserves_published_modes(tmp_path)
         write_outputs(
             db,
             {
-                source: "SELECT * FROM input WHERE parse_status = 'success'",
-                other_source: "SELECT * FROM input WHERE parse_status <> 'success'",
+                source: "SELECT *, 'ast' AS parser FROM input WHERE parse_status = 'success'",
+                other_source: "SELECT *, 'tree-sitter' AS parser FROM input WHERE parse_status <> 'success'",
             },
             "parquet",
         )
@@ -184,8 +185,26 @@ def test_exact_pair_budget_is_cumulative_and_preserves_published_modes(tmp_path)
             )
         }
     )
-    with pytest.raises(ValueError, match="Compressed aggregation partitions exceed"):
+    with pytest.raises(
+        ValueError,
+        match=r"Compressed aggregation partitions \(python shard 1/2\) exceed",
+    ):
         publish("extended", no_stage_space)
+    no_rollup_space = config.model_copy(
+        update={
+            "analytics": config.analytics.model_copy(
+                update={
+                    "repo_groups": 1,
+                    "max_cooccurrence_pairs": 7,
+                    "max_temp_directory_size": "1B",
+                }
+            )
+        }
+    )
+    with pytest.raises(
+        ValueError, match="Compressed Core group totals.*max_temp_directory_size"
+    ):
+        publish("core", no_rollup_space)
     assert not list(config.analytics.temp_directory.iterdir())
     assert report_directory(root, mode="extended") == extended
     assert report_directory(root, mode="core") == core

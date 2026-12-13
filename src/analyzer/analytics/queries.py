@@ -301,12 +301,20 @@ THRESHOLD_CORE_REPORT_NAMES = (
     "python_file_thresholds",
     *(f"{name}_by_python_files" for name in CORE_REPORTS),
 )
-CORE_REPORT_NAMES = (
+FILE_COUNT_CORE_REPORT_NAMES = (
     *BASE_CORE_REPORT_NAMES,
     PYTHON_FILE_COVERAGE,
     *PYTHON_FILE_RANKINGS.values(),
 )
 EXTENDED_REPORT_NAMES = tuple(EXTENDED_REPORTS)
+SOURCE_REPORT_NAMES = (
+    "source_files",
+    "python_imports",
+    "toml_dependencies",
+    "source_cohort",
+    "source_comparison",
+)
+CORE_REPORT_NAMES = (*FILE_COUNT_CORE_REPORT_NAMES, *SOURCE_REPORT_NAMES)
 REPORT_NAMES = frozenset(
     (*CORE_REPORT_NAMES, *THRESHOLD_CORE_REPORT_NAMES, *EXTENDED_REPORT_NAMES)
 )

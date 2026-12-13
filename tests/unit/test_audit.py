@@ -103,8 +103,9 @@ def test_audit_publication_pins_core_and_preserves_trajectory_after_pruning(
                 {
                     shard: f"""
                     SELECT '{index}' AS content_id, 12::BIGINT AS size_bytes,
-                           [{index}::BIGINT] AS repo_ids, 'success' AS parse_status,
+                           [{index}::BIGINT] AS repo_ids, 'success' AS parse_status, 'ast' AS parser,
                            [{{'root_module': 'numpy', 'module_path': 'numpy',
+                              'is_dynamic': false, 'is_type_checking': false,
                               'imported_symbol': NULL::VARCHAR, 'is_relative': false}}] AS imports
                 """
                 },

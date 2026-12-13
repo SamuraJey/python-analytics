@@ -33,6 +33,45 @@ def _parquet(conn, root: Path, name: str, query: str):
     )
 
 
+def test_dataset_selector_scans_only_direct_analytics_children(tmp_path):
+    pytest.importorskip("streamlit")
+    from analyzer.dashboard_data import report_roots
+
+    data = tmp_path / "data"
+    ready = data / "study" / "analytics"
+    empty = data / "pending" / "analytics"
+    for path in (ready, empty, data / "unrelated", tmp_path / "outside" / "analytics"):
+        path.mkdir(parents=True)
+    (ready / "CURRENT").write_text("published")
+    (data / "linked").symlink_to(tmp_path / "outside", target_is_directory=True)
+    assert report_roots(data, None) == [ready, empty]
+    assert report_roots(data, empty) == [empty, ready]
+
+
+def test_comparison_search_keeps_global_ties_and_counts_only_missing_repositories(
+    tmp_path,
+):
+    pytest.importorskip("streamlit")
+    from analyzer.dashboard_compare import _mismatches, _package_ranks
+
+    with duckdb.connect() as db:
+        _parquet(
+            db,
+            tmp_path,
+            "source_comparison",
+            """SELECT * FROM (VALUES ('alpha', 5, 4, 4), ('beta', 5, 2, 1), ('gamma', 0, 3, 0))
+               t(package, imports, declarations, matches)""",
+        )
+    (row,) = _package_ranks(tmp_path, "BETA", 10, False)
+    assert (row["import_rank"], row["declaration_rank"]) == (1, 3)
+    (row,) = _package_ranks(tmp_path, "gamma", 10, False)
+    assert row["import_rank"] is None and row["declaration_rank"] == 2
+    (imports,) = _mismatches(tmp_path, "imports", "beta", 10)
+    (declarations,) = _mismatches(tmp_path, "declarations", "beta", 10)
+    assert (imports["unmatched"], imports["share_pct"]) == (4, 80)
+    assert (declarations["unmatched"], declarations["share_pct"]) == (1, 50)
+
+
 def test_default_is_raw_import_names(tmp_path):
     app = pytest.importorskip("streamlit.testing.v1")
     with duckdb.connect(config={"threads": "2"}) as db:
@@ -133,6 +172,33 @@ def test_arbitrary_file_range_filters_rankings_and_recalculates_denominators(tmp
             "share_pct": 50.0,
         }
     ]
+
+
+def test_package_comparison_keeps_ranks_outside_top_and_missing_packages(tmp_path):
+    pytest.importorskip("streamlit")
+    from analyzer.dashboard import _package_ranks
+
+    with duckdb.connect(config={"threads": "1"}) as db:
+        _parquet(
+            db,
+            tmp_path,
+            "top_third_party",
+            """SELECT * FROM (VALUES ('b', 5), ('a', 5), ('c', 2))
+               t(package, repository_count)""",
+        )
+        _parquet(
+            db,
+            tmp_path,
+            "top_declared",
+            """SELECT * FROM (VALUES ('new', 9, 'runtime', true), ('a', 7, 'runtime', true),
+                  ('b', 1, 'runtime', true), ('c', 15, 'runtime', false), ('b', 12, 'build', true))
+               t(package, repository_count, dependency_type, is_direct)""",
+        )
+    ranks = {
+        row["package"]: (row["import_rank"], row["declaration_rank"])
+        for row in _package_ranks(tmp_path, 2)
+    }
+    assert ranks == {"a": (1, 2), "b": (2, 3), "new": (None, 1)}
 
 
 def test_sensitivity_labels_describe_fixed_eligible_denominator(tmp_path):

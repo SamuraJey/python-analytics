@@ -395,16 +395,20 @@ def aggregate(
     sample_path: Annotated[
         Path | None, typer.Option("--sample", exists=True, dir_okay=False)
     ] = None,
-    mode: ReportMode = "core",
+    mode: ReportMode | None = None,
 ) -> None:
-    """Generate core or extended DuckDB reports, independently of ingestion."""
+    """Build the full dashboard (core and extended), or only the requested mode."""
     config: Config = ctx.obj
     with State(config) as state:
         reconcile(config, state)
-        paths = analytics.aggregate(config, state, sample_path=sample_path, mode=mode)
-    console.print(
-        f"Wrote {len(paths)} reports to {config.storage.analytics_dir}", markup=False
-    )
+        for target in (mode,) if mode else ("core", "extended"):
+            paths = analytics.aggregate(
+                config, state, sample_path=sample_path, mode=target
+            )
+            console.print(
+                f"Wrote {len(paths)} {target} reports to {config.storage.analytics_dir}",
+                markup=False,
+            )
 
 
 @app.command()

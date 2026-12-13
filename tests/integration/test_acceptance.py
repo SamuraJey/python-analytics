@@ -274,8 +274,48 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
     analytics_dir = root / "analytics"
     call("aggregate")
     reports = report_directory(analytics_dir)
-    call("aggregate", "--mode", "extended")
     extended = report_directory(analytics_dir, mode="extended")
+    imports = read_rows(reports / "python_imports.parquet")
+    assert any(
+        row["module_path"] == "xml.etree"
+        and row["is_dynamic"]
+        and row["is_type_checking"]
+        and row["parser"] == "ast"
+        and row["resolution"] == "stdlib"
+        for row in imports
+    )
+    assert any(
+        row["parser"] == "tree-sitter" and row["root_module"] == "json"
+        for row in imports
+    )
+    assert (
+        sum(row["observations"] for row in imports if row["root_module"] == "numpy")
+        == 2
+    )
+    dependencies = read_rows(reports / "toml_dependencies.parquet")
+    assert [
+        (row["version"], row["observations"])
+        for row in dependencies
+        if row["package"] == "numpy"
+    ] == [(">=2", 1)]
+    assert any(
+        row["manifest_type"] == "uv.lock" and row["version"] == "2.3.0"
+        for row in dependencies
+    )
+    # Repo 20 has a setup.py and a lock, but no pyproject; it is not in the cohort.
+    assert read_rows(reports / "source_cohort.parquet") == [{"repository_count": 2}]
+    comparison = {
+        row["package"]: (row["imports"], row["declarations"], row["matches"])
+        for row in read_rows(reports / "source_comparison.parquet")
+    }
+    assert comparison == {
+        "numpy": (2, 1, 1),
+        "pandas": (1, 1, 1),
+        "opencv-python-headless": (1, 1, 1),
+        "scikit-learn": (1, 0, 0),
+        "requests": (0, 1, 0),
+        "polars": (0, 1, 0),
+    }
     assert {file.stem for file in extended.glob("*.parquet")} == set(
         EXTENDED_REPORT_NAMES
     )
@@ -357,12 +397,6 @@ def test_two_shard_pipeline(tmp_path, corpus, monkeypatch):
     reports = report_directory(analytics_dir)
     for name in CORE_REPORT_NAMES:
         assert read_rows(reports / f"{name}.parquet") == ungrouped[name], name
-    call(
-        "aggregate",
-        "--mode",
-        "extended",
-        overrides=("--set", "analytics.repo_groups=3"),
-    )
     grouped_extended = report_directory(analytics_dir, mode="extended")
     for name in EXTENDED_REPORT_NAMES:
         assert read_rows(grouped_extended / f"{name}.parquet") == read_rows(

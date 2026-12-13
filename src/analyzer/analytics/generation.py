@@ -15,6 +15,8 @@ from analyzer.analytics.queries import (
     BASE_CORE_REPORT_NAMES,
     CORE_REPORT_NAMES,
     EXTENDED_REPORT_NAMES,
+    FILE_COUNT_CORE_REPORT_NAMES,
+    SOURCE_REPORT_NAMES,
     THRESHOLD_CORE_REPORT_NAMES,
 )
 from analyzer.storage.state import ensure_directory, sync_directory
@@ -127,7 +129,12 @@ def _validate(
         total = _regular_file(catalog).st_size
         artifacts = json.loads(catalog.read_bytes())
         if allow_legacy_core and isinstance(artifacts, dict):
-            for previous in (BASE_CORE_REPORT_NAMES, THRESHOLD_CORE_REPORT_NAMES):
+            for previous in (
+                BASE_CORE_REPORT_NAMES,
+                THRESHOLD_CORE_REPORT_NAMES,
+                FILE_COUNT_CORE_REPORT_NAMES,
+                (*BASE_CORE_REPORT_NAMES, *SOURCE_REPORT_NAMES),
+            ):
                 if artifacts.keys() == _artifact_names(previous):
                     reports = previous
                     break

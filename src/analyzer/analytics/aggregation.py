@@ -1,7 +1,7 @@
 import shutil
 import sys
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from hashlib import file_digest, sha256
 from json import dumps
 from pathlib import Path
@@ -31,6 +31,7 @@ from analyzer.analytics.queries import (
     REPO_OBSERVATIONS_BY_PYTHON_FILES,
     REPO_PYTHON_WITH_CONTENT,
 )
+from analyzer.analytics.sources import write_sources
 from analyzer.config import analytics_temp_bytes
 from analyzer.resolution.packages import ALIASES
 from analyzer.resolution.stdlib import stdlib_inventory
@@ -108,6 +109,8 @@ def _write_reports(
     reports = EXTENDED_REPORTS if extended else CORE_REPORTS
     started = monotonic()
     with database(config) as connection:
+        connection.execute("SET preserve_insertion_order = false")
+        scratch = _Scratch(connection, config)
         for kind in ("python", "manifests"):
             parquet_source(connection, kind, paths[kind])
         _load_resolution_evidence(connection, inventory)
@@ -123,9 +126,8 @@ def _write_reports(
         )
         partitions = []
         if groups > 1:
-            temp_limit = analytics_temp_bytes(config.analytics.max_temp_directory_size)
-            partitions, staged_bytes = _partition_inputs(
-                connection, config, paths, inputs, temp_limit, extended=extended
+            partitions = _partition_inputs(
+                connection, scratch, paths, inputs, groups, extended=extended
             )
         _progress(f"Aggregating {mode}: 0/{groups} repository groups")
         pair_count = 0
@@ -144,13 +146,12 @@ def _write_reports(
                 group_inputs,
                 extended=extended,
                 count_python_files=not extended,
+                core_scratch=None if extended else scratch,
             )
             if partitions:
-                for paths_in_view in files.values():
-                    for path in paths_in_view:
-                        staged_bytes -= path.stat().st_blocks * 512
-                        path.unlink()
-                _set_spill_limit(connection, temp_limit - staged_bytes)
+                scratch.release(
+                    path for paths_in_view in files.values() for path in paths_in_view
+                )
             _progress(
                 f"Aggregating {mode}: {group + 1}/{groups} repository groups "
                 f"({monotonic() - group_started:.1f}s for this group, "
@@ -161,8 +162,18 @@ def _write_reports(
             _write_pair_totals(
                 connection, groups, pair_count, config.analytics.max_cooccurrence_pairs
             )
+        _progress(
+            f"Writing {len(EXTENDED_REPORT_NAMES if extended else CORE_REPORT_NAMES)} {mode} reports"
+        )
         queries = {}
         for name, report in reports.items():
+            table = f"total_{name}"
+            if not extended:
+                parts = sorted((scratch.root / table).glob("*.parquet"))
+                sources = ", ".join(sql_string(path) for path in parts)
+                connection.execute(
+                    f"CREATE TEMP VIEW {table} AS SELECT * FROM read_parquet([{sources}], hive_partitioning=false)"
+                )
             denominator = (
                 ""
                 if report.denominator is None
@@ -174,7 +185,7 @@ def _write_reports(
             queries[output / f"{name}.parquet"] = f"""
                 SELECT {report.dimensions}, sum(repository_count)::BIGINT AS repository_count
                        {denominator}
-                FROM total_{name}
+                FROM {table}
                 GROUP BY {report.dimensions}
                 ORDER BY repository_count DESC, {report.dimensions}
             """
@@ -182,6 +193,11 @@ def _write_reports(
                 queries[output / f"{PYTHON_FILE_RANKINGS[name]}.parquet"] = (
                     _python_file_ranking_query(name, report.dimensions)
                 )
+                _progress(f"Writing {name} and {PYTHON_FILE_RANKINGS[name]}")
+                write_outputs(connection, queries, "parquet")
+                queries.clear()
+                connection.execute(f"DROP VIEW {table}")
+                scratch.release(parts)
         if not extended:
             queries[output / f"{PYTHON_FILE_COVERAGE}.parquet"] = (
                 _python_file_coverage_query()
@@ -189,8 +205,15 @@ def _write_reports(
             queries[output / "coverage.parquet"] = _coverage_query(
                 connection, shard_counts, paths, sampled=sample_path is not None
             )
-        _progress(f"Writing {len(queries)} {mode} reports")
         write_outputs(connection, queries, "parquet")
+        if not extended:
+            # Completed manifests are partitioned by input language. Never infer
+            # the original source from a dependency or include Python's setup.py.
+            toml = [p for p in paths["manifests"] if p.parent.name == "toml"]
+            connection.execute("DROP VIEW manifests_files")
+            parquet_source(connection, "manifests", toml)
+            _progress("Writing Python, TOML and paired repository statistics")
+            write_sources(connection, output, sampled=sample_path is not None)
 
 
 def _progress(message: str) -> None:
@@ -215,26 +238,62 @@ def _repo_input_queries(
     }
 
 
-def _set_spill_limit(connection: duckdb.DuckDBPyConnection, remaining: int) -> None:
-    connection.execute(f"SET max_temp_directory_size = '{remaining}B'")
+class _Scratch:
+    """Share the DuckDB spill quota with compressed input partitions and group counts."""
+
+    def __init__(self, connection: duckdb.DuckDBPyConnection, config: Config) -> None:
+        self.connection = connection
+        self.root = Path(
+            connection.execute("SELECT current_setting('temp_directory')").fetchone()[0]
+        )
+        self.limit = analytics_temp_bytes(config.analytics.max_temp_directory_size)
+        self.reserve = config.storage.min_free_bytes
+        self.bytes = 0
+
+    def add(self, paths: Iterable[Path], label: str) -> None:
+        self.bytes += sum(path.stat().st_blocks * 512 for path in paths)
+        if self.bytes > self.limit:
+            raise ValueError(
+                f"{label} exceed analytics.max_temp_directory_size "
+                f"({self.bytes:,} > {self.limit:,} bytes total staged)"
+            )
+        if shutil.disk_usage(self.root).free < self.reserve:
+            raise ValueError(f"Disk reserve reached while staging {label.lower()}")
+        self._update_spill_limit()
+
+    def release(self, paths: Iterable[Path]) -> None:
+        for path in paths:
+            self.bytes -= path.stat().st_blocks * 512
+            path.unlink()
+        self._update_spill_limit()
+
+    def _update_spill_limit(self) -> None:
+        self.connection.execute(
+            f"SET max_temp_directory_size = '{self.limit - self.bytes}B'"
+        )
+
+    def write_total(self, table: str, group: int, query: str) -> None:
+        directory = self.root / table
+        if group == 0:
+            directory.mkdir()
+        path = directory / f"{group}.parquet"
+        self.connection.execute(
+            f"COPY ({query}) TO {sql_string(path)} (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+        self.add((path,), f"Compressed Core group totals ({table}, group {group + 1})")
 
 
 def _partition_inputs(
     connection: duckdb.DuckDBPyConnection,
-    config: Config,
+    scratch: _Scratch,
     paths: dict[str, list[Path]],
     inputs: dict[str, str],
-    temp_limit: int,
+    groups: int,
     *,
     extended: bool,
-) -> tuple[list[dict[str, list[Path]]], int]:
-    groups = config.analytics.repo_groups
-    (temp_dir,) = connection.execute(
-        "SELECT current_setting('temp_directory')"
-    ).fetchone()
-    staging = Path(temp_dir) / "partitions"
+) -> list[dict[str, list[Path]]]:
+    staging = scratch.root / "partitions"
     partitions: list[dict[str, list[Path]]] = [{} for _ in range(groups)]
-    staged_bytes = 0
     bucket = repo_bucket_sql("repo_id", groups)
     symbol = "item.imported_symbol" if extended else "NULL::VARCHAR"
     content_id = "" if extended else "content_id, "
@@ -254,7 +313,6 @@ def _partition_inputs(
             )) AS dependencies
         """,
     }
-    connection.execute("SET preserve_insertion_order = false")
     connection.execute("SET partitioned_write_flush_threshold = 32768")
     for kind, projection in projections.items():
         sources = paths[kind]
@@ -275,27 +333,19 @@ def _partition_inputs(
                 ) TO {sql_string(batch)}
                 (FORMAT parquet, COMPRESSION zstd, PARTITION_BY (repo_group), ROW_GROUP_SIZE 16384)
             """)
-            for path in batch.glob("repo_group=*/*.parquet"):
+            parts = list(batch.glob("repo_group=*/*.parquet"))
+            for path in parts:
                 group = int(path.parent.name.split("=", 1)[1])
                 partitions[group].setdefault(view, []).append(path)
-                staged_bytes += path.stat().st_blocks * 512
-            if staged_bytes > temp_limit:
-                raise ValueError(
-                    f"Compressed aggregation partitions exceed analytics.max_temp_directory_size "
-                    f"after {kind} shard {index}/{len(sources)} "
-                    f"({staged_bytes:,} > {temp_limit:,} bytes)"
-                )
-            if shutil.disk_usage(staging).free < config.storage.min_free_bytes:
-                raise ValueError(
-                    "Disk reserve reached while preparing aggregation partitions"
-                )
-            _set_spill_limit(connection, temp_limit - staged_bytes)
+            scratch.add(
+                parts,
+                f"Compressed aggregation partitions ({kind} shard {index}/{len(sources)})",
+            )
             _progress(
                 f"Prepared {kind} shard {index}/{len(sources)} "
-                f"({staged_bytes / 1024**2:.1f} MiB staged)"
+                f"({scratch.bytes / 1024**2:.1f} MiB staged)"
             )
-    connection.execute("RESET preserve_insertion_order")
-    return partitions, staged_bytes
+    return partitions
 
 
 def _partition_query(paths: Sequence[Path], empty_query: str) -> str:
@@ -331,6 +381,7 @@ def _aggregate_group(
     *,
     extended: bool = False,
     count_python_files: bool = False,
+    core_scratch: _Scratch | None = None,
 ) -> int:
     for view, query in inputs.items():
         connection.execute(f"CREATE TEMP VIEW {view} AS {query}")
@@ -367,6 +418,9 @@ def _aggregate_group(
         else f"SELECT {metrics} FROM repo_observations"
     )
     for table, query in targets.items():
+        if core_scratch is not None and table != "group_repo_counts":
+            core_scratch.write_total(table, group, query)
+            continue
         start = (
             f"CREATE TEMP TABLE {table} AS" if group == 0 else f"INSERT INTO {table}"
         )

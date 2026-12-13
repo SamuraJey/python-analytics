@@ -865,9 +865,7 @@ def main() -> None:
     step.add_argument("--lock-fd", type=int, required=True)
     step.add_argument("keys", nargs="+")
     reports = commands.add_parser("reports")
-    reports.add_argument(
-        "--mode", choices=("core", "extended", "diagnostic"), required=True
-    )
+    reports.add_argument("--mode", choices=("core", "extended", "diagnostic"))
     args = cli.parse_args()
     if args.memory_gib <= 0:
         cli.error("--memory-gib must be positive")
@@ -899,13 +897,11 @@ def main() -> None:
             if args.command == "validate-toml":
                 _toml_validation(config, root, args)
             elif args.command == "reports":
-                command = (
-                    ["audit"]
-                    if args.mode == "diagnostic"
-                    else ["aggregate", "--mode", args.mode]
-                )
+                command = ["audit"] if args.mode == "diagnostic" else ["aggregate"]
+                if args.mode in ("core", "extended"):
+                    command.extend(("--mode", args.mode))
                 report = _supervise(
-                    config, root, args, command, f"{args.mode}-reports.json"
+                    config, root, args, command, f"{args.mode or 'all'}-reports.json"
                 )
                 print(json.dumps(report, indent=2))
                 if report["returncode"] or report["blocked"]:
