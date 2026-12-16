@@ -3,6 +3,7 @@ name = "python-analytics"
 version = "0.1.0"
 description = "Repository-level import and dependency analytics for The Stack v3 Full"
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "SamuraJ", email = "47861714+SamuraJey@users.noreply.github.com" }
 ]
